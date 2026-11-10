@@ -24,8 +24,8 @@ No network access and no third-party packages.
 The skill lives in `skill/`. Copy it into the agent's skills directory:
 
 ```sh
-mkdir -p ~/.qoder/skills
-cp -r skill ~/.qoder/skills/lesson-gate
+mkdir -p ~/.qoder/skills/lesson-gate
+cp -r skill/. ~/.qoder/skills/lesson-gate/
 ```
 
 Windows PowerShell:
