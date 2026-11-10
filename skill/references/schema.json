@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Furox-Art/lesson-gate/skill/references/schema.json",
+  "title": "lesson-gate ledger event",
+  "description": "One JSON object per line of events.jsonl. Events are append-only; lesson status is derived by folding the stream in order.",
+  "oneOf": [
+    { "$ref": "#/$defs/lesson" },
+    { "$ref": "#/$defs/repeat" },
+    { "$ref": "#/$defs/check" },
+    { "$ref": "#/$defs/proof" }
+  ],
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "scope": {
+      "type": "object",
+      "required": ["kind", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["user", "project", "repo"] },
+        "value": { "type": "string", "minLength": 1 }
+      }
+    },
+    "lesson": {
+      "type": "object",
+      "required": [
+        "v",
+        "kind",
+        "at",
+        "id",
+        "signature",
+        "scope",
+        "trigger",
+        "category",
+        "expected",
+        "actual",
+        "evidence",
+        "keywords"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "kind": { "const": "lesson" },
+        "at": { "$ref": "#/$defs/at" },
+        "id": { "$ref": "#/$defs/hash" },
+        "signature": { "$ref": "#/$defs/hash" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "trigger": {
+          "enum": ["correction", "command_failure", "ci_failure", "self_audit"]
+        },
+        "category": {
+          "enum": [
+            "unverified_claim",
+            "overwrite",
+            "guessed_value",
+            "ignored_instruction",
+            "broken_output",
+            "missing_test",
+            "scope_creep",
+            "other"
+          ]
+        },
+        "expected": { "type": "string", "minLength": 1 },
+        "actual": { "type": "string", "minLength": 1 },
+        "evidence": { "type": "string" },
+        "keywords": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "repeat": {
+      "type": "object",
+      "required": ["v", "kind", "at", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "kind": { "const": "repeat" },
+        "at": { "$ref": "#/$defs/at" },
+        "id": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["v", "kind", "at", "id", "positive", "negative", "cwd"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "kind": { "const": "check" },
+        "at": { "$ref": "#/$defs/at" },
+        "id": { "$ref": "#/$defs/hash" },
+        "positive": { "type": "string", "minLength": 1 },
+        "negative": { "type": "string", "minLength": 1 },
+        "cwd": { "type": ["string", "null"] }
+      }
+    },
+    "proof": {
+      "type": "object",
+      "required": ["v", "kind", "at", "id", "positive_exit", "negative_exit", "ok"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "kind": { "const": "proof" },
+        "at": { "$ref": "#/$defs/at" },
+        "id": { "$ref": "#/$defs/hash" },
+        "positive_exit": { "type": ["integer", "null"] },
+        "negative_exit": { "type": ["integer", "null"] },
+        "ok": { "type": "boolean" }
+      }
+    }
+  }
+}
