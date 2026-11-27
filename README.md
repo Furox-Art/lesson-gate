@@ -2,6 +2,24 @@
 
 Deterministic mistake ledger for AI agents. A mistake is recorded once; it counts as learned only when an executable check proves it: the same Python checker exits 0 on the good fixture and exactly 1 on the bad fixture. Status never depends on a model's claim.
 
+## Active learning loop (0.3.0)
+
+A host can enforce the following lifecycle instead of relying on the agent to remember to call the skill.
+
+1. Run **gate --phase start** before a task. It re-verifies all applicable controls and blocks unresolved lessons, regardless of keywords.
+2. Capture corrections with **add**, or report an already known lesson ID with **recur**. Escaped recurrences invalidate the earlier proof and require a revised control.
+3. Repair the problem, promote a revised checker and fixtures, and verify. Repair work can use the lower-level **run** wrapper without the start gate.
+4. Stage the result and call **gate --phase delivery --artifact FILE**. Controls promoted with **--target output** check the actual staged bytes, not just their good/bad fixtures.
+5. Release the result only after exit 0. A rejected output is recorded as a blocked attempt; corrected output may be retried without changing a working checker.
+
+For an executable host task, **guard** runs the start gate, captures nonzero exits, stages stdout, and releases it only after the delivery gate passes.
+
+```sh
+python3 skill/scripts/lesson_gate.py guard --scope project:demo --label answer -- python3 generate_answer.py
+```
+
+For chat hosts and file-producing agents, implement the event and delivery contract in [host integration](skill/references/host-integration.md). The CLI cannot intercept a host that never invokes it. This is external behavioral adaptation, not model-weight training.
+
 ## Status model
 
 | status | meaning | produced by |
@@ -10,7 +28,7 @@ Deterministic mistake ledger for AI agents. A mistake is recorded once; it count
 | `promoted` | a check exists, not proven | `promote` |
 | `verified` | positive exits 0, negative exits 1, content-bound proof recorded after the latest check | `verify` |
 
-Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified. A proof older than the latest check, missing its content hash, or referring to changed checker/fixture bytes is stale and does not count.
+Only `verified` counts as learned by the protocol. An escaped recurrence invalidates that status even if the old checker still passes. `preflight` exits 1 while any matched lesson is not verified. A proof older than the latest check, missing its content hash, or referring to changed checker/fixture bytes is stale and does not count.
 
 ## Requirements
 
@@ -66,9 +84,12 @@ The ledger defaults to `~/.qoder/lesson-gate`. Override it with `--store DIR` or
 | command | purpose |
 |---|---|
 | `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; identical content records a repeat |
-| `promote ID --positive CMD --negative CMD [--cwd DIR]` | attach an executable check |
+| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output]` | attach an executable check |
 | `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on a failing or unrunnable check |
 | `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `gate --phase PHASE [--scope K:V ...] [--artifact FILE]` | reverify and enforce all applicable lessons at a task boundary |
+| `guard --scope K:V --label LABEL -- COMMAND ...` | gate a host task and hold stdout until delivery passes |
+| `recur ID` | record an escaped recurrence and require a revised control |
 | `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
 | `export [--include-open]` | verified rules, timestamps excluded |

@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -146,11 +146,11 @@ def validate_event(e, seen, checks):
     need(isinstance(e, dict), "event is not an object")
     kind = e.get("kind")
     fields = {"lesson": {"signature","scope","trigger","category","expected","actual","evidence","keywords"},
-              "repeat": set(), "check": {"positive","negative","cwd"},
+              "repeat": set(), "blocked": set(), "check": {"positive","negative","cwd"},
               "proof": {"positive_exit","negative_exit","ok"}}
     need(isinstance(kind,str) and kind in fields, "unknown event kind")
     required = {"v","kind","at","id"} | fields[kind]
-    need(required <= e.keys() <= required | ({"check_hash"} if kind == "proof" else set()), "invalid fields")
+    need(required <= e.keys() <= required | ({"check_hash"} if kind == "proof" else {"control_hash", "target"} if kind == "check" else set()), "invalid fields")
     need(type(e["v"]) is int and e["v"] == SCHEMA_VERSION, "invalid version")
     need(isinstance(e["at"],str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",e["at"]) is not None, "invalid timestamp")
     try:
@@ -174,6 +174,10 @@ def validate_event(e, seen, checks):
         if kind=="check":
             need(nonempty(e["positive"]) and nonempty(e["negative"]), "invalid commands")
             need(e["cwd"] is None or nonempty(e["cwd"]), "invalid cwd")
+            if "control_hash" in e:
+                need(digest(e["control_hash"]), "invalid control hash")
+            if "target" in e:
+                need(e["target"] in ("fixture", "output"), "invalid check target")
             checks.add(lid)
         elif kind=="proof":
             need(lid in checks, "proof without check")
@@ -221,6 +225,8 @@ def load_events(store: Path) -> list[dict]:
 def fold(events: list[dict]) -> dict[str, dict]:
     lessons: dict[str, dict] = {}
     repeats: Counter[str] = Counter()
+    last_repeat: dict[str, int] = {}
+    blocked: Counter[str] = Counter()
     checks: dict[str, tuple[int, dict]] = {}
     proofs: dict[str, tuple[int, dict]] = {}
     for index, event in enumerate(events):
@@ -230,6 +236,9 @@ def fold(events: list[dict]) -> dict[str, dict]:
             lessons.setdefault(lesson_id, event)
         elif kind == "repeat" and isinstance(lesson_id, str):
             repeats[lesson_id] += 1
+            last_repeat[lesson_id] = index
+        elif kind == "blocked" and isinstance(lesson_id, str):
+            blocked[lesson_id] += 1
         elif kind == "check" and isinstance(lesson_id, str):
             checks[lesson_id] = (index, event)
         elif kind == "proof" and isinstance(lesson_id, str):
@@ -239,10 +248,12 @@ def fold(events: list[dict]) -> dict[str, dict]:
     for lesson_id, lesson in lessons.items():
         check_entry = checks.get(lesson_id)
         proof_entry = proofs.get(lesson_id)
+        needs_review = check_entry is not None and last_repeat.get(lesson_id, -1) > check_entry[0]
         if check_entry is None:
             status = "open"
         elif (
-            proof_entry is not None
+            not needs_review
+            and proof_entry is not None
             and proof_entry[0] > check_entry[0]
             and proof_entry[1].get("ok") is True
             and proof_entry[1].get("check_hash") is not None
@@ -257,6 +268,8 @@ def fold(events: list[dict]) -> dict[str, dict]:
             "proof": proof_entry[1] if proof_entry else None,
             "status": status,
             "repeats": repeats[lesson_id],
+            "needs_review": needs_review,
+            "blocked_attempts": blocked[lesson_id],
         }
     return rows
 
@@ -298,6 +311,10 @@ def check_inputs(check: dict):
     if len(set(paths)) != 3 or paths[1].read_bytes() == paths[2].read_bytes():
         raise LedgerError("checker and fixtures must be distinct; fixture contents must differ")
     return paths
+
+
+def control_hash(contents):
+    return hashlib.sha256(canonical([hashlib.sha256(data).hexdigest() for data in contents]).encode("utf-8")).hexdigest()
 
 
 def check_material(check: dict):
@@ -419,16 +436,28 @@ def cmd_promote(args: argparse.Namespace) -> int:
         "positive": args.positive,
         "negative": args.negative,
         "cwd": cwd,
+        "target": args.target,
     }
-    check_inputs(event)
+    _, contents = check_material(event)
+    event["control_hash"] = control_hash(contents)
+    previous = rows[args.id]
+    if previous["needs_review"] and previous["check"].get("control_hash") == event["control_hash"]:
+        raise LedgerError("recurrence requires a revised checker or fixture; unchanged control rejected")
     append_event(store, event, args.dry_run)
     print(f"promote id={args.id} status=promoted")
     return EXIT_OK
 
 
+def scoped_rows(rows, scopes):
+    requested = [parse_scope(scope) for scope in scopes or []]
+    return {lid: row for lid, row in rows.items()
+            if not requested or row["lesson"]["scope"]["kind"] == "user"
+            or (row["lesson"]["scope"]["kind"], row["lesson"]["scope"]["value"]) in requested}
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     store = resolve_store(args.store)
-    rows = fold(load_events(store))
+    rows = scoped_rows(fold(load_events(store)), getattr(args, "scope", None))
     checks = sorted(
         ((lesson_id, row) for lesson_id, row in rows.items() if row["check"] is not None),
         key=lambda item: item[0],
@@ -450,6 +479,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     failures = 0
     for lesson_id, row in checks:
         check = row["check"]
+        if row["needs_review"]:
+            print(f"FAIL id={lesson_id} recurrence requires revised control and promotion")
+            failures += 1
+            continue
         fingerprint = None
         try:
             fingerprint, contents = check_material(check)
@@ -530,9 +563,11 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         print(
             f"[{row['status'].upper()}] id={lesson_id[:12]} "
             f"category={lesson.get('category')} scope={scope.get('kind')}:{scope.get('value')} "
-            f"repeats={row['repeats']}"
+            f"repeats={row['repeats']} blocked={row['blocked_attempts']}"
         )
         print(f"  expected: {lesson.get('expected')}")
+        if row["needs_review"]:
+            print("  recurrence: revised control required before verification")
         check = row["check"]
         if check is None:
             print("  check: none")
@@ -563,6 +598,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
         "by_status": {key: by_status[key] for key in sorted(by_status)},
         "by_category": {key: by_category[key] for key in sorted(by_category)},
         "repeat_events": sum(row["repeats"] for row in rows.values()),
+        "review_required_ids": sorted(lid for lid, row in rows.items() if row["needs_review"]),
+        "blocked_attempts": sum(row["blocked_attempts"] for row in rows.values()),
         "top_signatures": [{"signature": key, "count": value} for key, value in top],
         "open_ids": sorted(lesson_id for lesson_id, row in rows.items() if row["status"] == "open"),
     }
@@ -619,7 +656,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with ledger_lock(store):
         fold(load_events(store))
     try:
-        code = subprocess.run(command, shell=False).returncode
+        code = subprocess.run(command, shell=False, stdout=getattr(args, "output", None)).returncode
     except OSError as exc:
         print(f"run: {exc}", file=sys.stderr)
         code = 127
@@ -636,6 +673,116 @@ def cmd_run(args: argparse.Namespace) -> int:
         with ledger_lock(store):
             cmd_add(record)
     return code if code >= 0 else 128 - code
+
+
+def cmd_recur(args):
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    if args.id not in rows:
+        raise LedgerError(f"unknown lesson id: {args.id}")
+    append_event(store, {"v": SCHEMA_VERSION, "kind": "repeat", "at": now_utc(),
+                         "id": args.id}, args.dry_run)
+    print(f"recurrence id={args.id} count={rows[args.id]['repeats'] + 1}; review required")
+    return EXIT_OK
+
+
+def verify_output(args):
+    store = resolve_store(args.store)
+    rows = scoped_rows(fold(load_events(store)), args.scope)
+    active = [(lid, row) for lid, row in sorted(rows.items())
+              if row["check"] and row["check"].get("target") == "output"]
+    if not active:
+        return EXIT_OK
+    if not args.artifact:
+        print("delivery: output checks require --artifact or guard")
+        return EXIT_FAIL
+    path = Path(args.artifact)
+    if not path.is_file():
+        print("delivery: staged output is missing")
+        return EXIT_FAIL
+    with path.open("rb") as handle:
+        payload = handle.read(16 * 1024 * 1024 + 1)
+    if len(payload) > 16 * 1024 * 1024:
+        print("delivery: staged output exceeds 16 MiB")
+        return EXIT_FAIL
+    failed = False
+    for lid, row in active:
+        if row["status"] != "verified":
+            failed = True
+            continue
+        try:
+            fingerprint, contents = check_material(row["check"])
+            if fingerprint != row["proof"]["check_hash"]:
+                raise LedgerError("checker changed after verification")
+            with tempfile.TemporaryDirectory(prefix="lesson-gate-output-") as directory:
+                checker, fixture = Path(directory) / "checker.py", Path(directory) / "fixture"
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(payload)
+                code, _ = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+            if fingerprint != check_fingerprint(row["check"]):
+                code = None
+        except (LedgerError, OSError):
+            code = None
+        print(f"output: {'PASS' if code == 0 else 'FAIL'} id={lid} exit={code}")
+        if code != 0:
+            failed = True
+            if code == 1:
+                # The control worked: count the blocked attempt, permit corrected retry.
+                append_event(store, {"v": SCHEMA_VERSION, "kind": "blocked", "at": now_utc(),
+                                     "id": lid}, False)
+    return EXIT_FAIL if failed else EXIT_OK
+
+
+def cmd_gate(args):
+    # Both boundaries load all lessons in scope; keyword filters cannot hide debt.
+    print(f"gate: {args.phase}", flush=True)
+    verification = cmd_verify(argparse.Namespace(
+        store=args.store, scope=args.scope, dry_run=False, timeout=args.timeout,
+        trusted_execution=args.trusted_execution))
+    preflight = cmd_preflight(argparse.Namespace(
+        store=args.store, scope=args.scope, text="", limit=0, allow_unverified=False))
+    output = EXIT_OK
+    if verification == EXIT_OK and preflight == EXIT_OK and args.phase == "delivery":
+        output = verify_output(args)
+    if verification != EXIT_OK or preflight != EXIT_OK or output != EXIT_OK:
+        print(f"gate: {args.phase} BLOCKED")
+        return EXIT_FAIL
+    print(f"gate: {args.phase} PASS")
+    return EXIT_OK
+
+
+def cmd_guard(args):
+    # Do not hold a lock over host work: a host may itself record corrections.
+    store = resolve_store(args.store)
+    if not normalize_text(args.label) or not (args.argv and args.argv != ["--"]):
+        raise LedgerError("guard requires a label and a command")
+    if not (store / ".lock").exists():
+        load_events(store)
+    scopes = [args.scope] + (args.also_scope or [])
+    for scope in scopes:
+        parse_scope(scope)
+    def gate(phase, artifact=None):
+        with ledger_lock(store):
+            return cmd_gate(argparse.Namespace(store=args.store, scope=scopes, phase=phase,
+                            timeout=args.timeout, trusted_execution=args.trusted_execution, artifact=artifact))
+    start = gate("start")
+    if start != EXIT_OK:
+        return start
+    # Hold stdout until delivery passes. Host side effects and stderr cannot be undone.
+    with tempfile.TemporaryDirectory(prefix="lesson-gate-guard-") as directory:
+        staged = Path(directory) / "output"
+        with staged.open("wb") as output:
+            args.output = output
+            code = cmd_run(args)
+        end = gate("delivery", str(staged))
+        if code != EXIT_OK or end != EXIT_OK:
+            print("guard: task stdout withheld", flush=True)
+            return code if code != EXIT_OK else end
+        with staged.open("rb") as output:
+            sys.stdout.flush()
+            shutil.copyfileobj(output, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+    return EXIT_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -666,6 +813,7 @@ def build_parser() -> argparse.ArgumentParser:
     promote.add_argument("--positive", required=True, help="command that must exit 0 on the fixed state")
     promote.add_argument("--negative", required=True, help="command that must exit non-zero on the bad state")
     promote.add_argument("--cwd", default=None)
+    promote.add_argument("--target", choices=("fixture", "output"), default="fixture", help="output also checks staged task output at delivery")
     promote.add_argument("--dry-run", action="store_true")
     promote.set_defaults(func=cmd_promote)
 
@@ -674,6 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--trusted-execution", action="store_true", help="explicitly run trusted checkers without sandbox")
     verify.add_argument("--dry-run", action="store_true", help="print planned work, run nothing")
     verify.add_argument("--timeout", type=int, default=120)
+    verify.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
     verify.set_defaults(func=cmd_verify)
 
     preflight = sub.add_parser("preflight", parents=[common], help="load applicable rules")
@@ -699,6 +848,29 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("argv", nargs=argparse.REMAINDER)
     run.set_defaults(func=cmd_run)
 
+    recur = sub.add_parser("recur", parents=[common], help="record a recurrence by lesson ID and invalidate proof")
+    recur.add_argument("id")
+    recur.add_argument("--dry-run", action="store_true")
+    recur.set_defaults(func=cmd_recur)
+
+    gate = sub.add_parser("gate", parents=[common], help="fresh verification and strict preflight at a task boundary")
+    gate.add_argument("--phase", required=True, choices=("start", "delivery"))
+    gate.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
+    gate.add_argument("--timeout", type=int, default=120)
+    gate.add_argument("--artifact", help="staged output file for delivery-time output checks")
+    gate.add_argument("--trusted-execution", action="store_true")
+    gate.set_defaults(func=cmd_gate)
+
+    guard = sub.add_parser("guard", parents=[common], help="run a host task only between passing gates")
+    guard.add_argument("--scope", required=True)
+    guard.add_argument("--also-scope", action="append")
+    guard.add_argument("--label", required=True)
+    guard.add_argument("--trigger", choices=("command_failure", "ci_failure"), default="command_failure")
+    guard.add_argument("--timeout", type=int, default=120)
+    guard.add_argument("--trusted-execution", action="store_true")
+    guard.add_argument("argv", nargs=argparse.REMAINDER)
+    guard.set_defaults(func=cmd_guard)
+
     return parser
 
 
@@ -712,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "timeout", 1) <= 0 or getattr(args, "limit", 0) < 0:
             raise LedgerError("invalid timeout or limit")
         store = resolve_store(args.store)
-        if args.command != "run" and not getattr(args, "dry_run", False) and (args.command in {"add", "promote", "verify"} or (store / ".lock").exists()):
+        if args.command not in {"run", "guard"} and not getattr(args, "dry_run", False) and (args.command in {"add", "promote", "verify", "recur", "gate"} or (store / ".lock").exists()):
             if not (store / ".lock").exists():
                 load_events(store)
             with ledger_lock(store):

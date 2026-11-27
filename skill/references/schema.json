@@ -6,6 +6,7 @@
   "oneOf": [
     { "$ref": "#/$defs/lesson" },
     { "$ref": "#/$defs/repeat" },
+    { "$ref": "#/$defs/blocked" },
     { "$ref": "#/$defs/check" },
     { "$ref": "#/$defs/proof" }
   ],
@@ -86,6 +87,17 @@
         "id": { "$ref": "#/$defs/hash" }
       }
     },
+    "blocked": {
+      "type": "object",
+      "required": ["v", "kind", "at", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "kind": { "const": "blocked" },
+        "at": { "$ref": "#/$defs/at" },
+        "id": { "$ref": "#/$defs/hash" }
+      }
+    },
     "check": {
       "type": "object",
       "required": ["v", "kind", "at", "id", "positive", "negative", "cwd"],
@@ -97,7 +109,9 @@
         "id": { "$ref": "#/$defs/hash" },
         "positive": { "type": "string", "minLength": 1 },
         "negative": { "type": "string", "minLength": 1 },
-        "cwd": { "type": ["string", "null"] }
+        "cwd": { "type": ["string", "null"] },
+        "control_hash": { "$ref": "#/$defs/hash" },
+        "target": { "enum": ["fixture", "output"] }
       }
     },
     "proof": {

@@ -43,7 +43,7 @@ class Base(unittest.TestCase):
         self.store = Path(self.tmp.name) / "store"
 
     def cli(self, *args, **kwargs):
-        if args[0] == "verify" and not SANDBOX_AVAILABLE:
+        if args[0] in {"verify", "gate"} and not SANDBOX_AVAILABLE:
             args = (*args, "--trusted-execution")
         return run_cli(args[0], "--store", str(self.store), *args[1:], **kwargs)
 
@@ -494,6 +494,126 @@ class HardeningTests(Base):
         lid = self.add()
         self.promote(lid)
         self.assertEqual(run_cli("verify","--store",str(self.store)).returncode,1)
+
+
+class LearningLoopTests(Base):
+    def guard(self, *command, scope="project:alpha", extra=()):
+        args = ["guard", "--scope", scope, "--label", "task", *extra]
+        if not SANDBOX_AVAILABLE:
+            args.append("--trusted-execution")
+        return self.cli(*args, "--", *command)
+
+    def test_recurrence_reopens_and_requires_changed_control(self):
+        lid = self.add()
+        pos, neg, good = self.promote(lid)
+        self.assertEqual(self.cli("verify").returncode, 0)
+        self.assertEqual(self.cli("recur", lid).returncode, 0)
+        self.assertEqual(self.cli("preflight").returncode, 1)
+        self.assertEqual(self.cli("verify").returncode, 1)
+        self.assertEqual(self.cli("promote",lid,"--positive",pos,"--negative",neg).returncode,2)
+        stats=json.loads(self.cli("stats","--json").stdout)
+        self.assertIn(lid,stats["review_required_ids"])
+        checker=good.parent/"checker.py"
+        checker.write_text(checker.read_text()+"\n# revised control\n",encoding="utf-8")
+        self.assertEqual(self.cli("promote",lid,"--positive",pos,"--negative",neg).returncode,0)
+        self.assertEqual(self.cli("verify").returncode,0)
+        self.assertEqual(self.cli("preflight").returncode,0)
+
+    def test_identical_add_invalidates_verified_lesson(self):
+        lid=self.add()
+        self.promote(lid)
+        self.assertEqual(self.cli("verify").returncode,0)
+        self.assertEqual(self.add(),lid)
+        self.assertEqual(self.cli("gate","--phase","delivery").returncode,1)
+        self.assertIn("No lessons exported",self.cli("export").stdout)
+
+    def test_gate_checks_all_scope_debt_without_keyword_filter(self):
+        lid=self.add(scope="project:alpha",keywords="unrelated word")
+        self.assertEqual(self.cli("gate","--phase","start","--scope","project:beta").returncode,0)
+        result=self.cli("gate","--phase","start","--scope","project:alpha")
+        self.assertEqual(result.returncode,1)
+        self.assertIn(lid[:12],result.stdout)
+
+    def test_guard_blocks_before_host_execution(self):
+        self.add(scope="project:alpha")
+        marker=Path(self.tmp.name)/"executed"
+        result=self.guard(sys.executable,"-c",f"from pathlib import Path; Path({str(marker)!r}).touch()")
+        self.assertEqual(result.returncode,1)
+        self.assertFalse(marker.exists())
+
+    def test_guard_captures_failure_and_withholds_stdout(self):
+        result=self.guard(sys.executable,"-c","print('UNAPPROVED_RESULT'); raise SystemExit(7)")
+        self.assertEqual(result.returncode,7)
+        self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
+        self.assertIn("delivery BLOCKED",result.stdout)
+        self.assertEqual(json.loads(self.cli("stats","--json").stdout)["lessons"],1)
+
+    def test_guard_blocks_delivery_after_new_correction(self):
+        args=[sys.executable,str(CLI),"add","--store",str(self.store),"--scope","project:alpha",
+              "--trigger","correction","--category","other","--expected","good","--actual","bad"]
+        code=f"import subprocess; subprocess.run({args!r},check=True); print('UNAPPROVED_RESULT')"
+        result=self.guard(sys.executable,"-c",code)
+        self.assertEqual(result.returncode,1,result.stdout+result.stderr)
+        self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
+        self.assertIn("delivery BLOCKED",result.stdout)
+
+    def test_guard_releases_stdout_only_on_success(self):
+        lid=self.add(scope="project:alpha")
+        self.promote(lid)
+        result=self.guard(sys.executable,"-c","print('APPROVED_RESULT')")
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn("start PASS",result.stdout)
+        self.assertIn("delivery PASS",result.stdout)
+        self.assertGreater(result.stdout.index("APPROVED_RESULT"),result.stdout.index("delivery PASS"))
+
+    def test_guard_additional_scope_is_enforced(self):
+        self.add(scope="repo:owner/name")
+        result=self.guard(sys.executable,"-c","print('UNAPPROVED_RESULT')",
+                          extra=("--also-scope","repo:owner/name"))
+        self.assertEqual(result.returncode,1)
+        self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
+
+
+    def output_control(self):
+        lid = self.add(scope="project:alpha", expected="task output must be good")
+        positive, negative, _ = self.make_checker(Path(self.tmp.name) / "output-check")
+        result = self.cli("promote", lid, "--positive", positive, "--negative", negative, "--target", "output")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return lid
+
+    def test_live_output_is_blocked_and_corrected_retry_passes(self):
+        lid = self.output_control()
+        result = self.guard(sys.executable, "-c", "print('bad')")
+        self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
+        self.assertIn(f"output: FAIL id={lid}", result.stdout)
+        self.assertIn("task stdout withheld", result.stdout)
+        stats = json.loads(self.cli("stats", "--json").stdout)
+        self.assertEqual(stats["blocked_attempts"], 1)
+        self.assertEqual(stats["review_required_ids"], [])
+        result = self.guard(sys.executable, "-c", "print('good')")
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertTrue(result.stdout.endswith("good\n"))
+
+    def test_delivery_requires_actual_output_when_control_registered(self):
+        self.output_control()
+        self.assertEqual(self.cli("gate", "--phase", "start").returncode, 0)
+        self.assertEqual(self.cli("gate", "--phase", "delivery").returncode, 1)
+        output = Path(self.tmp.name)/"candidate"
+        output.write_text("good", encoding="utf-8")
+        self.assertEqual(self.cli("gate", "--phase", "delivery", "--artifact", str(output)).returncode, 0)
+
+    def test_unrunnable_output_checker_never_releases_output(self):
+        lid = self.add(scope="project:alpha")
+        positive, negative, good = self.make_checker(Path(self.tmp.name)/"output-check")
+        (good.parent/"checker.py").write_text(
+            "import pathlib, sys\ns=pathlib.Path(sys.argv[1]).read_text().strip()\n"
+            "if s not in ('good','bad'): raise RuntimeError('unexpected')\n"
+            "raise SystemExit(0 if s=='good' else 1)\n", encoding="utf-8")
+        self.assertEqual(self.cli("promote",lid,"--positive",positive,"--negative",negative,"--target","output").returncode,0)
+        result = self.guard(sys.executable,"-c","print('UNAPPROVED_RESULT')")
+        self.assertEqual(result.returncode,1,result.stdout+result.stderr)
+        self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
+        self.assertEqual(json.loads(self.cli("stats","--json").stdout)["blocked_attempts"],0)
 
 
 if __name__ == "__main__":

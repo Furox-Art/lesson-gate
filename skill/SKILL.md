@@ -17,6 +17,18 @@ A mistake is not learned because it was written down. It is learned only when an
 
 Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified unless the caller passes `--allow-unverified` and states why in the answer.
 
+## Host-enforced active learning
+
+When a host provides lifecycle hooks, require these commands and honor their exit codes:
+
+- Before normal work: `python3 <skill-dir>/scripts/lesson_gate.py gate --phase start`. Add repeated scope arguments if the project/repo are known. Do not hide unresolved lessons using keywords.
+- Record corrections with add; for a known lesson that escaped the control, use recur ID. An escaped recurrence invalidates its proof and requires a revised checker or fixtures.
+- Perform remediation separately using run if necessary; promote the revised control and verify it.
+- Stage the actual response or file and call gate --phase delivery --artifact FILE. For an output-specific rule, promote with --target output. A rejected output is not deliverable; correct it and retry.
+- For host commands, use guard --scope K:V --label LABEL -- COMMAND to stage stdout and enforce both gates.
+
+A blocked attempt means the control worked; it is counted without invalidating its proof. An escaped recurrence means the control or host failed and requires review. Do not substitute fixture-only validation for a real output check. Read [host integration](references/host-integration.md) for the host contract.
+
 ## Automatic capture (do not wait for a manual call)
 
 Run these on every turn:
@@ -50,9 +62,12 @@ If Node is unavailable, run `python3 <skill-dir>/scripts/lesson_gate.py` with th
 | command | purpose |
 |---|---|
 | `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; duplicate content records a repeat |
-| `promote ID --positive CMD --negative CMD [--cwd DIR]` | attach an executable check |
+| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output]` | attach an executable check |
 | `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on any failure or unrunnable check |
 | `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `gate --phase PHASE [--scope K:V ...] [--artifact FILE]` | strict task boundary |
+| `guard --scope K:V --label LABEL -- COMMAND ...` | enforce both gates and stage stdout |
+| `recur ID` | invalidate a lesson after recurrence |
 | `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
 | `export [--include-open]` | verified rules, timestamps excluded |
