@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,16 @@ def run_cli(*args, env=None, cwd=None):
     )
 
 
+def sandbox_available():
+    if sys.platform != "linux" or not shutil.which("bwrap"):
+        return False
+    return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"],
+                          capture_output=True).returncode == 0
+
+
+SANDBOX_AVAILABLE = sandbox_available()
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -32,6 +43,8 @@ class Base(unittest.TestCase):
         self.store = Path(self.tmp.name) / "store"
 
     def cli(self, *args, **kwargs):
+        if args[0] == "verify" and not SANDBOX_AVAILABLE:
+            args = (*args, "--trusted-execution")
         return run_cli(args[0], "--store", str(self.store), *args[1:], **kwargs)
 
     def add(self, **overrides):
@@ -267,8 +280,10 @@ class VerifyTests(Base):
 
     def test_negative_that_passes_fails_verify(self):
         lesson_id = self.add()
-        positive, _, _ = self.make_checker(Path(self.tmp.name) / "check")
-        result = self.cli("promote", lesson_id, "--positive", positive, "--negative", positive)
+        positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
+        # A different bad fixture which the same checker incorrectly accepts.
+        (good.parent / "checker.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+        result = self.cli("promote", lesson_id, "--positive", positive, "--negative", negative)
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.cli("verify")
         self.assertEqual(result.returncode, 1)
@@ -344,6 +359,141 @@ class DeterminismTests(Base):
             outputs.append(result.stdout.encode("utf-8"))
         self.assertEqual(outputs[0], outputs[1])
         self.assertNotIn(b" at=", outputs[0])
+
+
+class HardeningTests(Base):
+    def test_unrelated_commands_rejected(self):
+        lid = self.add()
+        positive = f'{shlex.quote(sys.executable)} -c "raise SystemExit(0)"'
+        negative = f'{shlex.quote(sys.executable)} -c "raise SystemExit(1)"'
+        self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", negative).returncode, 2)
+
+    def test_identical_fixture_rejected(self):
+        lid = self.add()
+        positive, _, _ = self.make_checker(Path(self.tmp.name) / "check")
+        self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", positive).returncode, 2)
+
+    def test_negative_crash_not_proof(self):
+        lid = self.add()
+        positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
+        (good.parent / "checker.py").write_text(
+            "import pathlib, sys\nif pathlib.Path(sys.argv[1]).read_text().strip() == 'bad':\n    raise RuntimeError('crash')\n",
+            encoding="utf-8")
+        self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", negative).returncode, 0)
+        self.assertEqual(self.cli("verify").returncode, 1)
+
+    def test_invalid_proof_fails_closed(self):
+        lid = self.add()
+        self.promote(lid)
+        with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"v":1,"kind":"proof","id":lid,"at":lg.now_utc(),
+                                "positive_exit":1,"negative_exit":0,"ok":True,"check_hash":"a"*64})+"\n")
+        before = self.ledger()
+        self.assertEqual(self.cli("preflight").returncode, 2)
+        self.assertEqual(self.cli("verify").returncode, 2)
+        self.assertEqual(self.ledger(), before)
+
+    def test_unknown_event_fails_closed(self):
+        lid = self.add()
+        with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"kind":"unknown","id":lid})+"\n")
+        self.assertEqual(self.cli("stats").returncode, 2)
+
+    def test_regression_without_record(self):
+        lid = self.add()
+        _, _, good = self.promote(lid)
+        self.assertEqual(self.cli("verify").returncode, 0)
+        good.write_text("bad changed\n", encoding="utf-8")
+        self.assertEqual(self.cli("preflight").returncode, 1)
+        self.assertEqual(self.cli("verify").returncode, 1)
+        self.assertEqual(self.cli("preflight").returncode, 1)
+        self.assertIn("No lessons exported", self.cli("export").stdout)
+
+    def test_legacy_proof_requires_reverification(self):
+        lid = self.add()
+        self.promote(lid)
+        with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"v":1,"kind":"proof","id":lid,"at":lg.now_utc(),
+                                "positive_exit":0,"negative_exit":1,"ok":True})+"\n")
+        self.assertEqual(self.cli("preflight").returncode, 1)
+        self.assertEqual(self.cli("verify").returncode, 0)
+
+    def test_phrase_and_multiple_scopes(self):
+        a = self.add(scope="project:alpha", expected="a", keywords="release notes")
+        b = self.add(scope="repo:owner/name", expected="b", keywords="release notes")
+        output = self.cli("preflight","--scope","project:alpha","--scope","repo:owner/name",
+                          "--text","Write release notes").stdout
+        self.assertIn(a[:12], output)
+        self.assertIn(b[:12], output)
+        self.assertNotIn(a[:12], self.cli("preflight","--text","release only").stdout)
+
+    def test_concurrent_add(self):
+        from concurrent.futures import ThreadPoolExecutor
+        args = ("add","--scope","user:global","--trigger","correction","--category","other",
+                "--expected","same","--actual","same")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.cli(*args), range(16)))
+        self.assertTrue(all(r.returncode == 0 for r in results), [r.stderr for r in results])
+        stats = json.loads(self.cli("stats","--json").stdout)
+        self.assertEqual(stats["lessons"],1)
+        self.assertEqual(stats["repeat_events"],15)
+
+    def test_run_captures_nonzero_without_arguments(self):
+        r = self.cli("run","--scope","project:alpha","--label","build","--",
+                     sys.executable,"-c","raise SystemExit(7) # SECRET-ARGUMENT")
+        self.assertEqual(r.returncode,7)
+        self.assertNotIn(b"SECRET-ARGUMENT",self.ledger())
+        self.assertEqual(json.loads(self.cli("stats","--json").stdout)["lessons"],1)
+        self.assertEqual(self.cli("run","--scope","project:alpha","--label","build","--",
+                                  sys.executable,"-c","raise SystemExit(0)").returncode,0)
+        self.assertEqual(json.loads(self.cli("stats","--json").stdout)["lessons"],1)
+
+    @unittest.skipUnless(SANDBOX_AVAILABLE, "Linux bubblewrap sandbox unavailable")
+    def test_sandbox_hides_host_files_and_environment(self):
+        lid = self.add()
+        positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
+        secret = Path(self.tmp.name) / "secret.txt"
+        secret.write_text("private",encoding="utf-8")
+        (good.parent / "checker.py").write_text(
+            f"import os, pathlib, sys\nassert not pathlib.Path({str(secret)!r}).exists()\n"
+            "assert 'LESSON_TEST_SECRET' not in os.environ\n"
+            "raise SystemExit(0 if pathlib.Path(sys.argv[1]).read_text().strip() == 'good' else 1)\n",
+            encoding="utf-8")
+        self.assertEqual(self.cli("promote",lid,"--positive",positive,"--negative",negative).returncode,0)
+        env = dict(os.environ, LESSON_TEST_SECRET="secret")
+        r = self.cli("verify",env=env)
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+
+    def test_missing_sandbox_never_falls_back(self):
+        from unittest.mock import patch
+        with patch.object(lg.shutil, "which", return_value=None):
+            code, reason = lg.run_checker([Path("checker.py"), Path("fixture")], 1, 1, False)
+        self.assertIsNone(code)
+        self.assertIn("sandbox unavailable", reason)
+
+    def test_wrong_proof_hash_is_stale(self):
+        lid = self.add()
+        self.promote(lid)
+        with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"v":1,"kind":"proof","id":lid,"at":lg.now_utc(),
+                                "positive_exit":0,"negative_exit":1,"ok":True,"check_hash":"a"*64})+"\n")
+        self.assertEqual(self.cli("preflight").returncode, 1)
+        self.assertIn("No lessons exported", self.cli("export").stdout)
+
+    def test_negative_exit_two_not_proof(self):
+        lid = self.add()
+        pos, neg, good = self.make_checker(Path(self.tmp.name) / "check")
+        (good.parent / "checker.py").write_text(
+            "import pathlib, sys\nraise SystemExit(0 if pathlib.Path(sys.argv[1]).read_text().strip() == 'good' else 2)\n",
+            encoding="utf-8")
+        self.assertEqual(self.cli("promote", lid, "--positive", pos, "--negative", neg).returncode, 0)
+        self.assertEqual(self.cli("verify").returncode, 1)
+
+    @unittest.skipIf(sys.platform == "linux", "non-Linux behavior only")
+    def test_no_sandbox_fails_closed(self):
+        lid = self.add()
+        self.promote(lid)
+        self.assertEqual(run_cli("verify","--store",str(self.store)).returncode,1)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,10 @@ import json
 import os
 import re
 import shlex
+import shutil
+import time
+import tempfile
+from contextlib import contextmanager
 import subprocess
 import sys
 from collections import Counter
@@ -21,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -98,22 +102,118 @@ def append_event(store: Path, event: dict, dry_run: bool) -> None:
         os.fsync(handle.fileno())
 
 
+@contextmanager
+def ledger_lock(store: Path):
+    store.mkdir(parents=True, exist_ok=True)
+    with open(store / ".lock", "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            if not handle.tell():
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            deadline = time.monotonic() + 180
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise LedgerError("ledger lock timeout")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def validate_event(e, seen, checks):
+    def need(ok, msg):
+        if not ok:
+            raise LedgerError(msg)
+    def digest(x):
+        return isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) is not None
+    def nonempty(x):
+        return isinstance(x, str) and bool(x.strip())
+    need(isinstance(e, dict), "event is not an object")
+    kind = e.get("kind")
+    fields = {"lesson": {"signature","scope","trigger","category","expected","actual","evidence","keywords"},
+              "repeat": set(), "check": {"positive","negative","cwd"},
+              "proof": {"positive_exit","negative_exit","ok"}}
+    need(isinstance(kind,str) and kind in fields, "unknown event kind")
+    required = {"v","kind","at","id"} | fields[kind]
+    need(required <= e.keys() <= required | ({"check_hash"} if kind == "proof" else set()), "invalid fields")
+    need(type(e["v"]) is int and e["v"] == SCHEMA_VERSION, "invalid version")
+    need(isinstance(e["at"],str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",e["at"]) is not None, "invalid timestamp")
+    try:
+        datetime.strptime(e["at"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise LedgerError("invalid timestamp") from exc
+    lid=e["id"]
+    need(digest(lid), "invalid id")
+    if kind == "lesson":
+        sc=e["scope"]
+        need(lid not in seen, "duplicate lesson")
+        need(isinstance(sc,dict) and set(sc)=={"kind","value"} and sc["kind"] in SCOPE_KINDS and nonempty(sc["value"]), "invalid scope")
+        need(e["trigger"] in TRIGGERS and e["category"] in CATEGORIES, "invalid trigger/category")
+        need(nonempty(e["expected"]) and nonempty(e["actual"]) and isinstance(e["evidence"],str), "invalid lesson text")
+        need(isinstance(e["keywords"],list) and all(isinstance(x,str) for x in e["keywords"]), "invalid keywords")
+        need(lid==compute_id(sc["kind"],sc["value"],e["category"],e["expected"],e["actual"]), "id mismatch")
+        need(e["signature"]==compute_signature(e["category"],e["expected"]), "signature mismatch")
+        seen.add(lid)
+    else:
+        need(lid in seen, "unknown lesson")
+        if kind=="check":
+            need(nonempty(e["positive"]) and nonempty(e["negative"]), "invalid commands")
+            need(e["cwd"] is None or nonempty(e["cwd"]), "invalid cwd")
+            checks.add(lid)
+        elif kind=="proof":
+            need(lid in checks, "proof without check")
+            pos,neg=e["positive_exit"],e["negative_exit"]
+            need(all(x is None or type(x) is int for x in (pos,neg)) and type(e["ok"]) is bool, "invalid proof types")
+            if "check_hash" in e:
+                need(digest(e["check_hash"]), "invalid check hash")
+                need(not e["ok"] or (pos==0 and neg==1), "inconsistent proof")
+            else:
+                need(e["ok"]==(pos==0 and neg is not None and neg!=0), "inconsistent legacy proof")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LedgerError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def load_events(store: Path) -> list[dict]:
     path = events_path(store)
     if not path.exists():
         return []
     events: list[dict] = []
+    seen, checks = set(), set()
     with open(path, "r", encoding="utf-8") as handle:
         for number, raw in enumerate(handle, 1):
             raw = raw.strip()
             if not raw:
                 continue
             try:
-                event = json.loads(raw)
+                event = json.loads(raw, object_pairs_hook=unique_object)
             except json.JSONDecodeError as exc:
                 raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
-            if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
-                raise LedgerError(f"corrupt ledger at line {number}: missing kind")
+            try:
+                validate_event(event, seen, checks)
+            except LedgerError as exc:
+                raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
             events.append(event)
     return events
 
@@ -145,6 +245,8 @@ def fold(events: list[dict]) -> dict[str, dict]:
             proof_entry is not None
             and proof_entry[0] > check_entry[0]
             and proof_entry[1].get("ok") is True
+            and proof_entry[1].get("check_hash") is not None
+            and proof_entry[1]["check_hash"] == check_fingerprint(check_entry[1])
         ):
             status = "verified"
         else:
@@ -182,21 +284,77 @@ def split_command(command: str) -> list[str]:
     return parts
 
 
-def run_command(command: str, cwd: str | None, timeout: int) -> tuple[int | None, str]:
-    parts = split_command(command)
+def check_inputs(check: dict):
+    pos, neg = split_command(check["positive"]), split_command(check["negative"])
+    if len(pos) != 3 or len(neg) != 3 or pos[:2] != neg[:2] or pos[2] == neg[2]:
+        raise LedgerError("use the same Python checker with distinct final fixture arguments")
+    exe = shutil.which(pos[0])
+    if not exe or Path(exe).resolve() != Path(sys.executable).resolve():
+        raise LedgerError("checker must use the same Python interpreter as lesson-gate")
+    base = Path(check.get("cwd") or os.getcwd())
+    paths = [(base / arg).resolve() for arg in (pos[1], pos[2], neg[2])]
+    if not all(p.is_file() for p in paths):
+        raise LedgerError("checker and both fixtures must exist as files")
+    if len(set(paths)) != 3 or paths[1].read_bytes() == paths[2].read_bytes():
+        raise LedgerError("checker and fixtures must be distinct; fixture contents must differ")
+    return paths
+
+
+def check_material(check: dict):
+    paths = check_inputs(check)
+    contents = [p.read_bytes() for p in paths]
+    if contents[1] == contents[2]:
+        raise LedgerError("fixture contents must differ")
+    material = {"check": check, "files": [hashlib.sha256(data).hexdigest() for data in contents],
+                "python": sys.version, "protocol": 2}
+    return hashlib.sha256(canonical(material).encode("utf-8")).hexdigest(), contents
+
+
+def check_fingerprint(check: dict) -> str | None:
     try:
-        completed = subprocess.run(
-            parts,
-            cwd=cwd,
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        return check_material(check)[0]
+    except (LedgerError, OSError):
+        return None
+
+
+
+def run_checker(paths, fixture_index, timeout, trusted):
+    checker, fixture = paths[0], paths[fixture_index]
+    exe = str(Path(sys.executable).resolve())
+    if trusted:
+        command = [sys.executable, "-I", str(checker), str(fixture)]
+        env = None
+        cwd = str(checker.parent)
+    else:
+        if sys.platform != "linux" or not shutil.which("bwrap"):
+            return None, "sandbox unavailable: Linux bubblewrap required; use --trusted-execution only for trusted checks"
+        runtime = [p for p in ("/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache") if Path(p).exists()]
+        # GitHub Actions installs Python in a version-specific runtime directory.
+        prefix = Path(sys.base_prefix).resolve()
+        if prefix.is_relative_to("/opt/hostedtoolcache/Python") and Path(exe).is_relative_to(prefix):
+            runtime.append(str(prefix))
+        if not any(Path(exe).is_relative_to(p) for p in runtime):
+            return None, "sandbox requires Python installed under a supported runtime path"
+        command = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+                   "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/work",
+                   "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin",
+                   "--setenv", "LANG", "C.UTF-8"]
+        for path in runtime:
+            command += ["--ro-bind", path, path]
+        command += ["--ro-bind", str(checker), "/work/checker.py",
+                    "--ro-bind", str(fixture), "/work/fixture",
+                    "--chdir", "/work", "--", exe, "-I", "/work/checker.py", "/work/fixture"]
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        cwd = None
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
-    return completed.returncode, ""
+    if result.stderr.startswith("bwrap:") or "Traceback (most recent call last):" in result.stderr:
+        return None, result.stderr[-500:].strip()
+    return result.returncode, result.stderr[-500:].strip()
+
 
 
 def keyword_tokens(text: str) -> set[str]:
@@ -247,9 +405,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
     rows = fold(load_events(store))
     if args.id not in rows:
         raise LedgerError(f"unknown lesson id: {args.id}")
-    split_command(args.positive)
-    split_command(args.negative)
-    cwd = None
+    cwd = str(Path.cwd().resolve())
     if args.cwd:
         cwd_path = Path(args.cwd).expanduser().resolve()
         if not cwd_path.is_dir():
@@ -264,6 +420,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
         "negative": args.negative,
         "cwd": cwd,
     }
+    check_inputs(event)
     append_event(store, event, args.dry_run)
     print(f"promote id={args.id} status=promoted")
     return EXIT_OK
@@ -289,13 +446,27 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print("dry-run: no commands executed, no proof written")
         return EXIT_OK
 
-    results: list[tuple[str, int | None, int | None, bool]] = []
+    results = []
     failures = 0
     for lesson_id, row in checks:
         check = row["check"]
-        positive_exit, positive_error = run_command(check["positive"], check.get("cwd"), args.timeout)
-        negative_exit, negative_error = run_command(check["negative"], check.get("cwd"), args.timeout)
-        ok = positive_exit == 0 and negative_exit is not None and negative_exit != 0
+        fingerprint = None
+        try:
+            fingerprint, contents = check_material(check)
+            # Run both tests against an immutable-in-intent snapshot, not changing host inputs.
+            with tempfile.TemporaryDirectory(prefix="lesson-gate-check-") as temp:
+                root = Path(temp)
+                checker, fixture = root / "checker.py", root / "fixture"
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(contents[1])
+                positive_exit, positive_error = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(contents[2])
+                negative_exit, negative_error = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+        except (LedgerError, OSError) as exc:
+            positive_exit = negative_exit = None
+            positive_error, negative_error = str(exc), ""
+        ok = fingerprint is not None and fingerprint == check_fingerprint(check) and positive_exit == 0 and negative_exit == 1
         if not ok:
             failures += 1
         reason = positive_error or negative_error
@@ -304,10 +475,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             f"{'PASS' if ok else 'FAIL'} id={lesson_id} "
             f"positive={positive_exit} negative={negative_exit}{suffix}"
         )
-        results.append((lesson_id, positive_exit, negative_exit, ok))
+        results.append((lesson_id, positive_exit, negative_exit, ok, fingerprint))
 
-    if args.record:
-        for lesson_id, positive_exit, negative_exit, ok in results:
+    if not args.dry_run:
+        for lesson_id, positive_exit, negative_exit, ok, fingerprint in results:
             append_event(
                 store,
                 {
@@ -318,6 +489,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     "positive_exit": positive_exit,
                     "negative_exit": negative_exit,
                     "ok": ok,
+                    "check_hash": fingerprint or "0" * 64,
                 },
                 False,
             )
@@ -327,18 +499,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def cmd_preflight(args: argparse.Namespace) -> int:
     store = resolve_store(args.store)
     rows = fold(load_events(store))
-    requested = parse_scope(args.scope) if args.scope else None
+    requested = [parse_scope(scope) for scope in args.scope] if args.scope else []
     tokens = keyword_tokens(args.text or "")
+    phrase = " " + " ".join(re.findall(r"[\w-]+", (args.text or "").casefold())) + " "
     matched: list[tuple[str, dict]] = []
     for lesson_id, row in rows.items():
         lesson = row["lesson"]
         scope = lesson.get("scope") or {}
         scope_kind = scope.get("kind")
         scope_value = scope.get("value")
-        if requested is not None and scope_kind != "user" and (scope_kind, scope_value) != requested:
+        if requested and scope_kind != "user" and (scope_kind, scope_value) not in requested:
             continue
         keywords = [str(item).casefold() for item in lesson.get("keywords") or []]
-        if tokens and keywords and not any(item in tokens for item in keywords):
+        if tokens and keywords and not any(" " + " ".join(re.findall(r"[\w-]+", item)) + " " in phrase for item in keywords):
             continue
         matched.append((lesson_id, row))
 
@@ -432,6 +605,39 @@ def cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    scope_kind, scope_value = parse_scope(args.scope)
+    if not normalize_text(args.label):
+        raise LedgerError("run requires a nonempty, nonsecret label")
+    command = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
+    if not command:
+        raise LedgerError("run requires a command after --")
+    # Validate the ledger before executing the explicitly supplied host command.
+    store = resolve_store(args.store)
+    if not (store / ".lock").exists():
+        load_events(store)
+    with ledger_lock(store):
+        fold(load_events(store))
+    try:
+        code = subprocess.run(command, shell=False).returncode
+    except OSError as exc:
+        print(f"run: {exc}", file=sys.stderr)
+        code = 127
+    if code != 0:
+        # Do not copy command arguments or output into the ledger: they may contain secrets.
+        label = normalize_text(args.label)
+        if not label:
+            raise LedgerError("run requires a nonempty, nonsecret label")
+        record = argparse.Namespace(
+            scope=f"{scope_kind}:{scope_value}", trigger=args.trigger,
+            category="other", expected=f"{label} exits 0",
+            actual=f"{label} exits {code}", evidence=f"exit={code}",
+            keywords="", store=args.store, dry_run=False)
+        with ledger_lock(store):
+            cmd_add(record)
+    return code if code >= 0 else 128 - code
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -464,14 +670,15 @@ def build_parser() -> argparse.ArgumentParser:
     promote.set_defaults(func=cmd_promote)
 
     verify = sub.add_parser("verify", parents=[common], help="run every check fail-closed")
-    verify.add_argument("--record", action="store_true", help="append proof events")
+    verify.add_argument("--record", action="store_true", help="compatibility flag; verification always records proof")
+    verify.add_argument("--trusted-execution", action="store_true", help="explicitly run trusted checkers without sandbox")
     verify.add_argument("--dry-run", action="store_true", help="print planned work, run nothing")
     verify.add_argument("--timeout", type=int, default=120)
     verify.set_defaults(func=cmd_verify)
 
     preflight = sub.add_parser("preflight", parents=[common], help="load applicable rules")
     preflight.add_argument("--text", default="")
-    preflight.add_argument("--scope", default=None)
+    preflight.add_argument("--scope", action="append", default=None, help="repeat for multiple scopes; omit for all")
     preflight.add_argument("--limit", type=int, default=20)
     preflight.add_argument("--allow-unverified", action="store_true")
     preflight.set_defaults(func=cmd_preflight)
@@ -485,6 +692,13 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--include-open", action="store_true")
     export.set_defaults(func=cmd_export)
 
+    run = sub.add_parser("run", parents=[common], help="execute an explicit host command and record nonzero exit")
+    run.add_argument("--scope", required=True)
+    run.add_argument("--label", required=True, help="nonsecret stable label for the command")
+    run.add_argument("--trigger", choices=("command_failure","ci_failure"), default="command_failure")
+    run.add_argument("argv", nargs=argparse.REMAINDER)
+    run.set_defaults(func=cmd_run)
+
     return parser
 
 
@@ -495,11 +709,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "timeout", 1) <= 0 or getattr(args, "limit", 0) < 0:
+            raise LedgerError("invalid timeout or limit")
+        store = resolve_store(args.store)
+        if args.command != "run" and not getattr(args, "dry_run", False) and (args.command in {"add", "promote", "verify"} or (store / ".lock").exists()):
+            if not (store / ".lock").exists():
+                load_events(store)
+            with ledger_lock(store):
+                return args.func(args)
         return args.func(args)
     except LedgerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
 

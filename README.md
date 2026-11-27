@@ -1,6 +1,6 @@
 # lesson-gate
 
-Deterministic mistake ledger for AI agents. A mistake is recorded once; it counts as learned only when an executable check proves it: the positive command exits 0 and the negative fixture exits non-zero. Status never depends on a model's claim.
+Deterministic mistake ledger for AI agents. A mistake is recorded once; it counts as learned only when an executable check proves it: the same Python checker exits 0 on the good fixture and exactly 1 on the bad fixture. Status never depends on a model's claim.
 
 ## Status model
 
@@ -8,16 +8,16 @@ Deterministic mistake ledger for AI agents. A mistake is recorded once; it count
 |---|---|---|
 | `open` | recorded, no control | `add` |
 | `promoted` | a check exists, not proven | `promote` |
-| `verified` | positive exits 0, negative exits non-zero, proof recorded after the latest check | `verify --record` |
+| `verified` | positive exits 0, negative exits 1, content-bound proof recorded after the latest check | `verify` |
 
-Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified. A proof older than the latest check is stale and does not count.
+Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified. A proof older than the latest check, missing its content hash, or referring to changed checker/fixture bytes is stale and does not count.
 
 ## Requirements
 
 - Python 3.11 or newer, standard library only.
 - Node 18 or newer when using the launcher that locates Python.
 
-No network access and no third-party packages.
+No third-party Python packages. Default verification requires Linux and Bubblewrap (bwrap); network and host home are isolated during checks.
 
 ## Install the skill
 
@@ -47,11 +47,11 @@ $GATE add --scope user:global --trigger correction --category unverified_claim \
 # add id=<sha256> status=open
 
 $GATE promote <id> \
-  --positive "python tools/check_versions.py" \
-  --negative "python fixtures/check_versions_bad.py"
+  --positive "python tools/check_versions.py fixtures/good.json" \
+  --negative "python tools/check_versions.py fixtures/bad.json"
 # promote id=<sha256> status=promoted
 
-$GATE verify --record
+$GATE verify
 # PASS id=<sha256> positive=0 negative=1
 
 $GATE preflight --text "write release notes" --scope user:global
@@ -67,12 +67,13 @@ The ledger defaults to `~/.qoder/lesson-gate`. Override it with `--store DIR` or
 |---|---|
 | `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; identical content records a repeat |
 | `promote ID --positive CMD --negative CMD [--cwd DIR]` | attach an executable check |
-| `verify [--record] [--timeout 120]` | run every check; exit 1 on a failing or unrunnable check |
-| `preflight [--text T] [--scope K:V] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on a failing or unrunnable check |
+| `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
 | `export [--include-open]` | verified rules, timestamps excluded |
 
-Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Commands are split POSIX-style and run with `shell=False`, so use forward slashes in paths on Windows.
+Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command strings are split POSIX-style. Use the same Python interpreter as the CLI, a self-contained checker file, and one fixture argument. Use forward slashes on Windows.
 
 ## Exit codes
 
@@ -85,10 +86,10 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Commands are spl
 ## Determinism
 
 - Lesson ids are SHA-256 over scope, category, and normalized expected/actual. Key order and extra whitespace do not change them.
-- The ledger is append-only JSONL with sorted keys and LF endings.
+- The ledger is append-only JSONL with sorted keys and LF endings. Local writers use an exclusive lock.
 - `export` omits timestamps and is byte-identical across runs and `PYTHONHASHSEED` values.
 - A corrupt or unreadable ledger exits 2 and writes nothing.
-- Every write path supports `--dry-run` and writes zero bytes.
+- Ledger commands add, promote and verify support `--dry-run` and writes zero bytes.
 
 ## Repository layout
 
@@ -108,9 +109,27 @@ Run the tests:
 python -m unittest discover -s tests -v
 ```
 
+## Verification and trust boundaries
+
+- A promoted check must use the same Python interpreter and checker script for both cases, with distinct good/bad files. The checker must be self-contained and use the standard library. Return 0 for acceptance, 1 for intentional rejection; crashes, missing inputs and other exit codes fail verification.
+- By default, verification runs in Bubblewrap on Linux using an isolated network, a cleared environment, read-only system runtime and only snapshots of the checker and current fixture. It fails closed if the sandbox is unavailable. Other platforms can use the explicit `--trusted-execution` option **only for reviewed, trusted code**; this is not a sandbox.
+- Every real verify writes a proof (including failure); `--record` is accepted for compatibility. A proof is tied to the check event, checker and fixture bytes, and Python version. Old unhashed proofs become unverified until rechecked. Check paths are local to the environment; re-promote with valid paths on another machine.
+- Runtime validation checks event fields, IDs, event order and proof consistency. The local ledger is not cryptographically authenticated: anyone with write access can forge consistent records. File locking coordinates local cooperating processes, not distributed writers.
+- A human or trusted host must review whether the checker actually measures the lesson. The protocol cannot establish semantic correctness or prove that the agent will never repeat a mistake.
+
+## Host integration
+
+Wrap explicitly authorized host commands to capture their nonzero exits without relying on the agent to remember:
+
+```sh
+python3 skill/scripts/lesson_gate.py run --scope project:demo --label build -- python3 build.py
+```
+
+The wrapper preserves the command exit code and records only the supplied nonsecret label and exit status, not arguments or output. It executes the caller-supplied host command outside the checker sandbox; use only authorized commands. CI can pass `--trigger ci_failure`. Correction and self-audit events still require a host adapter invoking add. Without such hooks the skill does not monitor the host automatically. Omit scope in preflight to include all scopes, or repeat --scope for applicable project/repo scopes. Multiword keywords match contiguous token phrases.
+
 ## Limits
 
-- A skill cannot retrain a model and cannot run as a daemon. Capture is automatic per turn plus the optional commit/CI gate.
+- A skill cannot retrain a model and cannot run as a daemon. Host integrations must invoke capture; the run wrapper records nonzero host-command exits automatically. User corrections and self-audits require host events or an agent call.
 - A check covers only the failure it encodes. A different variant is a new lesson.
 - Lessons without a check stay `open`; `stats` shows that debt.
 - The ledger is plain text. Do not put tokens, passwords, or private URLs in it.

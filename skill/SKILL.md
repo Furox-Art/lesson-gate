@@ -5,7 +5,7 @@ description: Deterministic mistake ledger for agent self-correction. Use when th
 
 # lesson-gate
 
-A mistake is not learned because it was written down. It is learned only when an executable check proves it: the positive command exits 0 and the negative fixture exits non-zero.
+A mistake is not learned because it was written down. It is learned only when an executable check proves it: the same Python checker exits 0 on the good fixture and exactly 1 on the bad fixture.
 
 ## Status model
 
@@ -13,7 +13,7 @@ A mistake is not learned because it was written down. It is learned only when an
 |---|---|
 | `open` | recorded, no control |
 | `promoted` | a check exists, not proven |
-| `verified` | positive exits 0, negative exits non-zero, proof recorded |
+| `verified` | positive exits 0, negative exits 1, proof recorded |
 
 Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified unless the caller passes `--allow-unverified` and states why in the answer.
 
@@ -30,14 +30,14 @@ The ledger defaults to `~/.qoder/lesson-gate`; override with `--store` or `LESSO
 ## Workflow
 
 1. **Preflight before starting.**
-   `node <skill-dir>/scripts/lesson_gate.cjs preflight --text "<task>" --scope user:global`
+   `node <skill-dir>/scripts/lesson_gate.cjs preflight --text "<task>" --limit 0`
    Apply every verified rule. For `open` or `promoted` results, either add a check or pass `--allow-unverified` with a one-line reason. Do not silently ignore a matched rule.
 2. **Work.** Record mistakes as they happen with the triggers above.
 3. **Promote what can be automated.**
-   `node <skill-dir>/scripts/lesson_gate.cjs promote <id> --positive "<command that passes now>" --negative "<command that fails on the old or bad state>"`
-   The negative command must really exercise the failure. A check that never fails proves nothing.
+   `node <skill-dir>/scripts/lesson_gate.cjs promote <id> --positive "python checker.py good.json" --negative "python checker.py bad.json"`
+   Use one self-contained checker and two distinct fixtures that reproduce the expected and defective behavior. Review the checker for relevance to the lesson; matching exit codes alone cannot prove semantic correctness.
 4. **Prove it.**
-   `node <skill-dir>/scripts/lesson_gate.cjs verify --record`
+   `node <skill-dir>/scripts/lesson_gate.cjs verify`
    A check that cannot run is a FAIL. Never treat a skipped check as a pass.
 5. **Export verified rules** into AGENTS.md or the project instructions:
    `node <skill-dir>/scripts/lesson_gate.cjs export --format agents`
@@ -51,12 +51,13 @@ If Node is unavailable, run `python3 <skill-dir>/scripts/lesson_gate.py` with th
 |---|---|
 | `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; duplicate content records a repeat |
 | `promote ID --positive CMD --negative CMD [--cwd DIR]` | attach an executable check |
-| `verify [--record] [--timeout 120]` | run every check; exit 1 on any failure or unrunnable check |
-| `preflight [--text T] [--scope K:V] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on any failure or unrunnable check |
+| `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
+| `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
 | `export [--include-open]` | verified rules, timestamps excluded |
 
-Every write path supports `--dry-run` and writes zero bytes. Commands are split POSIX-style and run with `shell=False`; use forward slashes in paths on Windows.
+Ledger commands add, promote and verify support `--dry-run` and writes zero bytes. Checker commands use POSIX-style splitting and one self-contained Python checker plus one fixture argument; use forward slashes on Windows.
 
 ## Secrets
 
@@ -69,9 +70,27 @@ Do not put tokens, passwords, or private URLs in `expected`, `actual`, or `evide
 - `export` excludes timestamps and is byte-identical across runs and `PYTHONHASHSEED` values.
 - A corrupt or unreadable ledger exits 2 and writes nothing (fail-closed).
 
+## Verification and trust boundaries
+
+- A promoted check must use the same Python interpreter and checker script for both cases, with distinct good/bad files. The checker must be self-contained and use the standard library. Return 0 for acceptance, 1 for intentional rejection; crashes, missing inputs and other exit codes fail verification.
+- By default, verification runs in Bubblewrap on Linux using an isolated network, a cleared environment, read-only system runtime and only snapshots of the checker and current fixture. It fails closed if the sandbox is unavailable. Other platforms can use the explicit `--trusted-execution` option **only for reviewed, trusted code**; this is not a sandbox.
+- Every real verify writes a proof (including failure); `--record` is accepted for compatibility. A proof is tied to the check event, checker and fixture bytes, and Python version. Old unhashed proofs become unverified until rechecked. Check paths are local to the environment; re-promote with valid paths on another machine.
+- Runtime validation checks event fields, IDs, event order and proof consistency. The local ledger is not cryptographically authenticated: anyone with write access can forge consistent records. File locking coordinates local cooperating processes, not distributed writers.
+- A human or trusted host must review whether the checker actually measures the lesson. The protocol cannot establish semantic correctness or prove that the agent will never repeat a mistake.
+
+## Host integration
+
+Wrap explicitly authorized host commands to capture their nonzero exits without relying on the agent to remember:
+
+```sh
+python3 <skill-dir>/scripts/lesson_gate.py run --scope project:demo --label build -- python3 build.py
+```
+
+The wrapper preserves the command exit code and records only the supplied nonsecret label and exit status, not arguments or output. It executes the caller-supplied host command outside the checker sandbox; use only authorized commands. CI can pass `--trigger ci_failure`. Correction and self-audit events still require a host adapter invoking add. Without such hooks the skill does not monitor the host automatically. Omit scope in preflight to include all scopes, or repeat --scope for applicable project/repo scopes. Multiword keywords match contiguous token phrases.
+
 ## Limits
 
-- A skill cannot retrain the model and cannot run as a daemon. "Continuous" means the triggers above run every turn plus the optional commit/CI gate.
+- A skill cannot retrain the model and cannot run as a daemon. The skill cannot intercept every host event by itself. Command failures can be captured by the run wrapper; corrections and self-audits require host hooks.
 - A check covers only the exact failure it encodes. A different variant is a new lesson.
 - Lessons without an executable check stay `open`; `stats` shows that debt.
 - The ledger is not encrypted and is not a substitute for repository review.

@@ -111,8 +111,15 @@
         "id": { "$ref": "#/$defs/hash" },
         "positive_exit": { "type": ["integer", "null"] },
         "negative_exit": { "type": ["integer", "null"] },
-        "ok": { "type": "boolean" }
-      }
+        "ok": { "type": "boolean" },
+        "check_hash": { "$ref": "#/$defs/hash" }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["check_hash"], "properties": { "ok": { "const": true } } },
+          "then": { "properties": { "positive_exit": { "const": 0 }, "negative_exit": { "const": 1 } } }
+        }
+      ]
     }
   }
 }
