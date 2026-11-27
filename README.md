@@ -20,6 +20,15 @@ python3 skill/scripts/lesson_gate.py guard --scope project:demo --label answer -
 
 For chat hosts and file-producing agents, implement the event and delivery contract in [host integration](skill/references/host-integration.md). The CLI cannot intercept a host that never invokes it. This is external behavioral adaptation, not model-weight training.
 
+## Agent integrations (0.5.0)
+
+Lesson-Gate is an independent mistake-prevention and verification engine, not
+a replacement agent. The generic candidate-worker adapter is platform-neutral.
+The optional [Hermes integration](integrations/hermes/README.md) connects
+persistent recall, explicit tool-error capture, and final-answer verification
+to the documented Hermes plugin hooks, requesting held streaming.
+It has contract tests; actual Hermes runtime deployment still needs validation.
+
 ## Persistent agent adapter (0.4.0)
 
 The host can use the platform-neutral `skill/scripts/lesson_agent.py` adapter
