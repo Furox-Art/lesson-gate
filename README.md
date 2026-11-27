@@ -20,6 +20,19 @@ python3 skill/scripts/lesson_gate.py guard --scope project:demo --label answer -
 
 For chat hosts and file-producing agents, implement the event and delivery contract in [host integration](skill/references/host-integration.md). The CLI cannot intercept a host that never invokes it. This is external behavioral adaptation, not model-weight training.
 
+## Persistent agent adapter (0.4.0)
+
+The host can use the platform-neutral `skill/scripts/lesson_agent.py` adapter
+for structured correction capture, automatic declarative controls, ranked
+persistent recall, bounded candidate repair, and optional trusted checkpoints.
+See [agent adapter](skill/references/agent-adapter.md) for the executable protocol.
+
+The host must supply the candidate-generation worker and enforce the delivery
+boundary. The adapter does not install or intercept a particular chat product.
+Arbitrary natural-language corrections remain open until an appropriate control
+is provided. Recall ranks lexical similarity; it does not automatically merge
+different lessons.
+
 ## Status model
 
 | status | meaning | produced by |

@@ -17,6 +17,19 @@ A mistake is not learned because it was written down. It is learned only when an
 
 Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified unless the caller passes `--allow-unverified` and states why in the answer.
 
+## Persistent agent adapter (0.4.0)
+
+The host can use the platform-neutral `scripts/lesson_agent.py` adapter
+for structured correction capture, automatic declarative controls, ranked
+persistent recall, bounded candidate repair, and optional trusted checkpoints.
+See [agent adapter](references/agent-adapter.md) for the executable protocol.
+
+The host must supply the candidate-generation worker and enforce the delivery
+boundary. The adapter does not install or intercept a particular chat product.
+Arbitrary natural-language corrections remain open until an appropriate control
+is provided. Recall ranks lexical similarity; it does not automatically merge
+different lessons.
+
 ## Host-enforced active learning
 
 When a host provides lifecycle hooks, require these commands and honor their exit codes:

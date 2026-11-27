@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Host-owned adapter for persistent lessons and bounded candidate repair."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+import lesson_gate as lg
+
+MAX_BYTES = 1024 * 1024
+RULE_TYPES = ("contains", "forbid", "prefix", "suffix", "json-key")
+CHECKER = '''import json, pathlib, sys
+RULE = %s
+try:
+    text = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8")
+except UnicodeError:
+    raise SystemExit(1)
+kind, value = RULE["kind"], RULE["value"]
+if kind == "contains":
+    ok = value in text
+elif kind == "forbid":
+    ok = value not in text
+elif kind == "prefix":
+    ok = text.startswith(value)
+elif kind == "suffix":
+    ok = text.endswith(value)
+elif kind == "json-key":
+    try:
+        obj = json.loads(text)
+        ok = isinstance(obj, dict) and value in obj
+    except ValueError:
+        ok = False
+else:
+    raise SystemExit(2)
+raise SystemExit(0 if ok else 1)
+'''
+
+
+def rule_files(kind, value):
+    if kind not in RULE_TYPES or not isinstance(value, str) or not value or len(value) > 4096:
+        raise lg.LedgerError("rule requires a supported kind and nonempty value (max 4096 characters)")
+    if kind == "forbid":
+        good, bad = "", value
+    elif kind == "json-key":
+        good, bad = json.dumps({value: True}), "{}"
+    else:
+        good, bad = value, ""
+    # Generated code uses only a fixed template and a Python literal, never model code.
+    return [CHECKER % repr({"kind": kind, "value": value}), good, bad]
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def lesson_id(args):
+    kind, value = lg.parse_scope(args.scope)
+    return lg.compute_id(kind, value, args.category, args.expected, args.actual)
+
+
+def gate(args, phase, artifact=None):
+    with contextlib.redirect_stdout(sys.stderr):
+        return lg.cmd_gate(argparse.Namespace(
+            store=str(args.store), scope=args.scope, phase=phase,
+            timeout=args.timeout, trusted_execution=False, artifact=artifact))
+
+
+def learn(args):
+    store = args.store
+    lid = lesson_id(args)
+    if (args.rule is None) != (args.value is None):
+        raise lg.LedgerError("--rule and --value must be supplied together")
+    files = rule_files(args.rule, args.value) if args.rule else None
+    if not lg.normalize_text(args.expected) or not lg.normalize_text(args.actual):
+        raise lg.LedgerError("expected and actual must be nonempty")
+    with lg.ledger_lock(store), contextlib.redirect_stdout(sys.stderr):
+        existing = lg.fold(lg.load_events(store))
+        lg.cmd_add(argparse.Namespace(scope=args.scope, trigger=args.trigger,
+            category=args.category, expected=args.expected, actual=args.actual,
+            evidence="", keywords=args.keywords, store=str(store), dry_run=False))
+        if files is None:
+            return {"id": lid, "status": lg.fold(lg.load_events(store))[lid]["status"]}
+        revision = hashlib.sha256(lg.canonical(files).encode()).hexdigest()
+        root = store / "controls" / lid / revision
+        paths = [root / name for name in ("checker.py", "good.txt", "bad.txt")]
+        for path, content in zip(paths, files):
+            atomic_write(path, content.encode("utf-8"))
+        previous = existing.get(lid)
+        if previous and previous["check"] and previous["check"].get("control_hash") == lg.control_hash([x.encode() for x in files]):
+            # A reported escaped recurrence must not be silently re-certified.
+            return {"id": lid, "status": "promoted", "review_required": True}
+        lg.cmd_promote(argparse.Namespace(id=lid, positive=shlex.join([sys.executable,str(paths[0]),str(paths[1])]),
+            negative=shlex.join([sys.executable,str(paths[0]),str(paths[2])]), cwd=str(root),
+            target="output", store=str(store), dry_run=False))
+        lg.cmd_verify(argparse.Namespace(store=str(store), scope=[args.scope], dry_run=False,
+            timeout=args.timeout, trusted_execution=False))
+        row = lg.fold(lg.load_events(store))[lid]
+        return {"id": lid, "status": row["status"], "review_required": row["needs_review"]}
+
+
+def normalized_tokens(text):
+    return set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def memory(store, scopes, query=""):
+    rows = lg.scoped_rows(lg.fold(lg.load_events(store)), scopes)
+    q = normalized_tokens(query)
+    result = []
+    for lid, row in sorted(rows.items()):
+        lesson = row["lesson"]
+        terms = normalized_tokens(lesson["expected"] + " " + " ".join(lesson["keywords"]))
+        score = len(q & terms) / len(q | terms) if q and terms else 0.0
+        result.append({"id":lid, "scope":lesson["scope"], "category":lesson["category"],
+            "rule":lesson["expected"], "status":row["status"], "repeats":row["repeats"],
+            "blocked_attempts":row["blocked_attempts"], "review_required":row["needs_review"],
+            "match":round(score, 4)})
+    return sorted(result, key=lambda item: (-item["match"], item["id"]))
+
+
+def read_candidate(path):
+    with path.open("rb") as f:
+        raw = f.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise lg.LedgerError("worker response exceeds 1 MiB")
+    obj = json.loads(raw, object_pairs_hook=lg.unique_object)
+    if not isinstance(obj, dict) or set(obj) != {"candidate"} or not isinstance(obj["candidate"], str):
+        raise lg.LedgerError("worker must return one JSON object containing candidate string")
+    return obj["candidate"]
+
+
+def record_worker_failure(args, reason):
+    with lg.ledger_lock(args.store), contextlib.redirect_stdout(sys.stderr):
+        lg.cmd_add(argparse.Namespace(scope=args.scope[0], trigger="command_failure",
+            category="other", expected="candidate worker returns a valid response",
+            actual=reason, evidence="", keywords="", store=str(args.store), dry_run=False))
+
+
+def task(args):
+    command = args.worker[1:] if args.worker and args.worker[0] == "--" else args.worker
+    if not command:
+        raise lg.LedgerError("task requires an explicitly configured candidate worker")
+    if not 1 <= args.attempts <= 5:
+        raise lg.LedgerError("attempts must be between 1 and 5")
+    if len(args.task.encode()) > MAX_BYTES:
+        raise lg.LedgerError("task exceeds 1 MiB")
+    with lg.ledger_lock(args.store):
+        if args.anchor:
+            check_prefix(args.store, args.anchor, require=True)
+        if gate(args, "start") != 0:
+            return 1
+        rules = memory(args.store, args.scope, args.task)
+    feedback = []
+    for attempt in range(1, args.attempts + 1):
+        request = lg.canonical({"task":args.task, "rules":rules, "attempt":attempt,
+                                "feedback":feedback}).encode("utf-8")
+        if len(request) > MAX_BYTES:
+            raise lg.LedgerError("worker request exceeds 1 MiB")
+        with tempfile.TemporaryDirectory(prefix="lesson-agent-") as d:
+            root = Path(d)
+            response, candidate = root/"response", root/"candidate"
+            try:
+                with response.open("wb") as output:
+                    result = subprocess.run(command, input=request, stdout=output, stderr=subprocess.DEVNULL,
+                                            timeout=args.worker_timeout, shell=False)
+            except (OSError, subprocess.TimeoutExpired):
+                record_worker_failure(args, "worker failed to start or timed out")
+                print("worker failed or timed out; no automatic retry", file=sys.stderr)
+                return 1
+            if result.returncode != 0:
+                record_worker_failure(args, f"candidate worker exits {result.returncode}")
+                return 1
+            try:
+                text = read_candidate(response)
+            except (ValueError, lg.LedgerError):
+                record_worker_failure(args, "invalid worker response")
+                return 1
+            candidate.write_bytes(text.encode("utf-8"))
+            with lg.ledger_lock(args.store):
+                if args.anchor:
+                    check_prefix(args.store, args.anchor, require=True)
+                before = {r["id"]:r["blocked_attempts"] for r in memory(args.store,args.scope)}
+                code = gate(args, "delivery", str(candidate))
+                if code == 0:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    return 0
+                rules = memory(args.store,args.scope,args.task)
+                feedback = [{"id":r["id"],"rule":r["rule"]} for r in rules
+                            if r["blocked_attempts"] > before.get(r["id"],0)]
+                if not feedback or any(r["status"] != "verified" for r in rules):
+                    return 1
+            print(f"candidate {attempt} rejected; repair requested", file=sys.stderr)
+    return 1
+
+
+def check_prefix(store, path, require):
+    path = path.resolve()
+    if path.is_relative_to(store.resolve()):
+        raise lg.LedgerError("checkpoint must be outside the ledger directory")
+    lg.load_events(store)
+    ledger = lg.events_path(store)
+    data = ledger.read_bytes() if ledger.exists() else b""
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=lg.unique_object)
+        if not isinstance(old, dict) or set(old) != {"bytes","sha256"}:
+            raise lg.LedgerError("invalid trusted checkpoint")
+        size = old["bytes"]
+        if type(size) is not int or size < 0 or size > len(data) or hashlib.sha256(data[:size]).hexdigest() != old["sha256"]:
+            raise lg.LedgerError("ledger differs from trusted checkpoint")
+    elif require:
+        raise lg.LedgerError("trusted checkpoint missing")
+    return {"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()}
+
+
+def checkpoint(args):
+    # The host must keep this outside the worker's write boundary.
+    path = args.checkpoint.resolve()
+    with lg.ledger_lock(args.store):
+        state = check_prefix(args.store, path, require=args.action == "check")
+        if args.action == "save":
+            atomic_write(path, lg.canonical(state).encode())
+    return {"integrity":"ok", "bytes":state["bytes"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", default=None)
+    parser.add_argument("--timeout", type=int, default=30)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("learn")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--category", choices=lg.CATEGORIES, default="other")
+    p.add_argument("--trigger", choices=lg.TRIGGERS, default="correction")
+    p.add_argument("--expected", required=True)
+    p.add_argument("--actual", required=True)
+    p.add_argument("--keywords", default="")
+    p.add_argument("--rule", choices=RULE_TYPES)
+    p.add_argument("--value")
+    p = sub.add_parser("recall")
+    p.add_argument("--scope", action="append", required=True)
+    p.add_argument("--query", default="")
+    p = sub.add_parser("task")
+    p.add_argument("--scope", action="append", required=True)
+    p.add_argument("--task", required=True)
+    p.add_argument("--attempts", type=int, default=3)
+    p.add_argument("--worker-timeout", type=int, default=120)
+    p.add_argument("--anchor", type=Path, help="required trusted checkpoint prefix, checked before generation and delivery")
+    p.add_argument("worker", nargs=argparse.REMAINDER)
+    p = sub.add_parser("checkpoint")
+    p.add_argument("action", choices=("save","check"))
+    p.add_argument("--checkpoint", type=Path, required=True)
+    args = parser.parse_args()
+    args.store = lg.resolve_store(args.store).resolve()
+    try:
+        if args.timeout <= 0 or getattr(args,"worker_timeout",1) <= 0:
+            raise lg.LedgerError("timeouts must be positive")
+        if args.command == "task":
+            return task(args)
+        if args.command == "learn":
+            result = learn(args)
+        elif args.command == "checkpoint":
+            result = checkpoint(args)
+        else:
+            with lg.ledger_lock(args.store):
+                result = memory(args.store,args.scope,args.query)
+        print(lg.canonical(result))
+        return 1 if args.command == "learn" and result["status"] != "verified" else 0
+    except (lg.LedgerError, OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"lesson-agent: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

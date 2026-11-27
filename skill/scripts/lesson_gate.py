@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
