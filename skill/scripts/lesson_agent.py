@@ -18,8 +18,8 @@ import unicodedata
 import lesson_gate as lg
 
 MAX_BYTES = 1024 * 1024
-RULE_TYPES = ("contains", "forbid", "prefix", "suffix", "json-key")
-CHECKER = '''import json, pathlib, sys
+RULE_TYPES = ("contains", "forbid", "prefix", "suffix", "json-key", "contains-ci", "forbid-ci", "min-chars", "max-chars")
+CHECKER = '''import json, pathlib, sys, unicodedata
 RULE = %s
 try:
     text = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8")
@@ -30,6 +30,15 @@ if kind == "contains":
     ok = value in text
 elif kind == "forbid":
     ok = value not in text
+elif kind in ("contains-ci", "forbid-ci"):
+    norm = lambda t: unicodedata.normalize("NFKC", t).casefold()
+    ok = norm(value) in norm(text)
+    if kind == "forbid-ci":
+        ok = not ok
+elif kind == "min-chars":
+    ok = len(text) >= int(value)
+elif kind == "max-chars":
+    ok = len(text) <= int(value)
 elif kind == "prefix":
     ok = text.startswith(value)
 elif kind == "suffix":
@@ -49,7 +58,12 @@ raise SystemExit(0 if ok else 1)
 def rule_files(kind, value):
     if kind not in RULE_TYPES or not isinstance(value, str) or not value or len(value) > 4096:
         raise lg.LedgerError("rule requires a supported kind and nonempty value (max 4096 characters)")
-    if kind == "forbid":
+    if kind in ("min-chars", "max-chars"):
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", value) or int(value) > 4096:
+            raise lg.LedgerError("length rule requires an integer from 1 to 4096")
+        n = int(value)
+        good, bad = ("x"*n, "x"*(n-1)) if kind == "min-chars" else ("x"*n, "x"*(n+1))
+    elif kind in ("forbid", "forbid-ci"):
         good, bad = "", value
     elif kind == "json-key":
         good, bad = json.dumps({value: True}), "{}"
@@ -103,22 +117,39 @@ def learn(args):
             evidence="", keywords=args.keywords, store=str(store), dry_run=False))
         if files is None:
             return {"id": lid, "status": lg.fold(lg.load_events(store))[lid]["status"]}
-        revision = hashlib.sha256(lg.canonical(files).encode()).hexdigest()
-        root = store / "controls" / lid / revision
-        paths = [root / name for name in ("checker.py", "good.txt", "bad.txt")]
-        for path, content in zip(paths, files):
-            atomic_write(path, content.encode("utf-8"))
-        previous = existing.get(lid)
-        if previous and previous["check"] and previous["check"].get("control_hash") == lg.control_hash([x.encode() for x in files]):
-            # A reported escaped recurrence must not be silently re-certified.
-            return {"id": lid, "status": "promoted", "review_required": True}
-        lg.cmd_promote(argparse.Namespace(id=lid, positive=shlex.join([sys.executable,str(paths[0]),str(paths[1])]),
-            negative=shlex.join([sys.executable,str(paths[0]),str(paths[2])]), cwd=str(root),
-            target="output", store=str(store), dry_run=False))
-        lg.cmd_verify(argparse.Namespace(store=str(store), scope=[args.scope], dry_run=False,
-            timeout=args.timeout, trusted_execution=False))
-        row = lg.fold(lg.load_events(store))[lid]
-        return {"id": lid, "status": row["status"], "review_required": row["needs_review"]}
+        return install_control(args, lid, files, existing.get(lid))
+
+
+def install_control(args, lid, files, previous):
+    store = args.store
+    revision = hashlib.sha256(lg.canonical(files).encode()).hexdigest()
+    root = store / "controls" / lid / revision
+    paths = [root / name for name in ("checker.py", "good.txt", "bad.txt")]
+    current = lg.fold(lg.load_events(store))[lid]
+    # An escaped recurrence requires a genuinely different control.
+    if current["needs_review"] and previous and previous["check"] and previous["check"].get("control_hash") == lg.control_hash([x.encode() for x in files]):
+        return {"id": lid, "status": "promoted", "review_required": True}
+    for path, content in zip(paths, files):
+        atomic_write(path, content.encode("utf-8"))
+    lg.cmd_promote(argparse.Namespace(id=lid, positive=shlex.join([sys.executable,str(paths[0]),str(paths[1])]),
+        negative=shlex.join([sys.executable,str(paths[0]),str(paths[2])]), cwd=str(root),
+        target="output", store=str(store), dry_run=False))
+    lg.cmd_verify(argparse.Namespace(store=str(store), scope=[args.scope], dry_run=False,
+        timeout=args.timeout, trusted_execution=False))
+    row = lg.fold(lg.load_events(store))[lid]
+    return {"id": lid, "status": row["status"], "review_required": row["needs_review"]}
+
+
+def revise(args):
+    files = rule_files(args.rule, args.value)
+    with lg.ledger_lock(args.store), contextlib.redirect_stdout(sys.stderr):
+        rows = lg.fold(lg.load_events(args.store))
+        if args.id not in rows:
+            raise lg.LedgerError("unknown lesson ID")
+        row = rows[args.id]
+        scope = row["lesson"]["scope"]
+        args.scope = f"{scope['kind']}:{scope['value']}"
+        return install_control(args, args.id, files, row)
 
 
 def normalized_tokens(text):
@@ -140,6 +171,53 @@ def memory(store, scopes, query=""):
     return sorted(result, key=lambda item: (-item["match"], item["id"]))
 
 
+def suggest(args):
+    rows = lg.scoped_rows(lg.fold(lg.load_events(args.store)), args.scope)
+    def similarity(a, b):
+        a, b = normalized_tokens(a), normalized_tokens(b)
+        return len(a & b) / len(a | b) if a and b else 0.0
+    results = []
+    for lid, row in rows.items():
+        lesson = row["lesson"]
+        if args.category and lesson["category"] != args.category:
+            continue
+        expected = similarity(args.expected, lesson["expected"])
+        actual = similarity(args.actual, lesson["actual"])
+        score = (expected + actual) / 2
+        if score > 0:
+            results.append({"id":lid, "expected":lesson["expected"], "actual":lesson["actual"],
+                            "scope":lesson["scope"],"status":row["status"],
+                            "score":round(score,4)})
+    return sorted(results,key=lambda item:(-item["score"],item["id"]))[:10]
+
+
+def ledger_digest(store):
+    path = lg.events_path(store)
+    return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+
+
+def audit(args):
+    # Test a private byte snapshot and return its digest to the trusted host.
+    if not args.artifact.is_file():
+        raise lg.LedgerError("candidate artifact must be a file")
+    with args.artifact.open("rb") as f:
+        payload = f.read(16 * 1024 * 1024 + 1)
+    if len(payload) > 16 * 1024 * 1024:
+        raise lg.LedgerError("candidate artifact exceeds 16 MiB")
+    with tempfile.TemporaryDirectory(prefix="lesson-audit-") as directory:
+        staged = Path(directory) / "candidate"
+        staged.write_bytes(payload)
+        with lg.ledger_lock(args.store):
+            if args.anchor:
+                check_prefix(args.store,args.anchor,require=True)
+            before = {r["id"]:r["blocked_attempts"] for r in memory(args.store,args.scope)}
+            code = gate(args,"delivery",str(staged))
+            rows = memory(args.store,args.scope)
+            return code, {"allowed":code==0, "sha256":hashlib.sha256(payload).hexdigest(),
+                          "blocked_ids":[r["id"] for r in rows if r["blocked_attempts"]>before.get(r["id"],0)],
+                          "unverified_ids":[r["id"] for r in rows if r["status"]!="verified"]}
+
+
 def read_candidate(path):
     with path.open("rb") as f:
         raw = f.read(MAX_BYTES + 1)
@@ -151,8 +229,10 @@ def read_candidate(path):
     return obj["candidate"]
 
 
-def record_worker_failure(args, reason):
+def record_worker_failure(args, reason, expected_ledger):
     with lg.ledger_lock(args.store), contextlib.redirect_stdout(sys.stderr):
+        if ledger_digest(args.store) != expected_ledger:
+            raise lg.LedgerError("ledger changed while worker ran")
         lg.cmd_add(argparse.Namespace(scope=args.scope[0], trigger="command_failure",
             category="other", expected="candidate worker returns a valid response",
             actual=reason, evidence="", keywords="", store=str(args.store), dry_run=False))
@@ -172,6 +252,7 @@ def task(args):
         if gate(args, "start") != 0:
             return 1
         rules = memory(args.store, args.scope, args.task)
+        expected_ledger = ledger_digest(args.store)
     feedback = []
     for attempt in range(1, args.attempts + 1):
         request = lg.canonical({"task":args.task, "rules":rules, "attempt":attempt,
@@ -186,19 +267,21 @@ def task(args):
                     result = subprocess.run(command, input=request, stdout=output, stderr=subprocess.DEVNULL,
                                             timeout=args.worker_timeout, shell=False)
             except (OSError, subprocess.TimeoutExpired):
-                record_worker_failure(args, "worker failed to start or timed out")
+                record_worker_failure(args, "worker failed to start or timed out", expected_ledger)
                 print("worker failed or timed out; no automatic retry", file=sys.stderr)
                 return 1
             if result.returncode != 0:
-                record_worker_failure(args, f"candidate worker exits {result.returncode}")
+                record_worker_failure(args, f"candidate worker exits {result.returncode}", expected_ledger)
                 return 1
             try:
                 text = read_candidate(response)
             except (ValueError, lg.LedgerError):
-                record_worker_failure(args, "invalid worker response")
+                record_worker_failure(args, "invalid worker response", expected_ledger)
                 return 1
             candidate.write_bytes(text.encode("utf-8"))
             with lg.ledger_lock(args.store):
+                if ledger_digest(args.store) != expected_ledger:
+                    raise lg.LedgerError("ledger changed while worker ran; retry from a fresh host session")
                 if args.anchor:
                     check_prefix(args.store, args.anchor, require=True)
                 before = {r["id"]:r["blocked_attempts"] for r in memory(args.store,args.scope)}
@@ -212,6 +295,7 @@ def task(args):
                             if r["blocked_attempts"] > before.get(r["id"],0)]
                 if not feedback or any(r["status"] != "verified" for r in rules):
                     return 1
+                expected_ledger = ledger_digest(args.store)
             print(f"candidate {attempt} rejected; repair requested", file=sys.stderr)
     return 1
 
@@ -259,6 +343,19 @@ def main():
     p.add_argument("--keywords", default="")
     p.add_argument("--rule", choices=RULE_TYPES)
     p.add_argument("--value")
+    p = sub.add_parser("revise")
+    p.add_argument("id")
+    p.add_argument("--rule", choices=RULE_TYPES, required=True)
+    p.add_argument("--value", required=True)
+    p = sub.add_parser("suggest")
+    p.add_argument("--scope", action="append", required=True)
+    p.add_argument("--category", choices=lg.CATEGORIES)
+    p.add_argument("--expected", required=True)
+    p.add_argument("--actual", required=True)
+    p = sub.add_parser("audit")
+    p.add_argument("--scope", action="append", required=True)
+    p.add_argument("--artifact", type=Path, required=True)
+    p.add_argument("--anchor", type=Path)
     p = sub.add_parser("recall")
     p.add_argument("--scope", action="append", required=True)
     p.add_argument("--query", default="")
@@ -279,15 +376,24 @@ def main():
             raise lg.LedgerError("timeouts must be positive")
         if args.command == "task":
             return task(args)
+        if args.command == "audit":
+            code, result = audit(args)
+            print(lg.canonical(result))
+            return code
         if args.command == "learn":
             result = learn(args)
+        elif args.command == "revise":
+            result = revise(args)
+        elif args.command == "suggest":
+            with lg.ledger_lock(args.store):
+                result = suggest(args)
         elif args.command == "checkpoint":
             result = checkpoint(args)
         else:
             with lg.ledger_lock(args.store):
                 result = memory(args.store,args.scope,args.query)
         print(lg.canonical(result))
-        return 1 if args.command == "learn" and result["status"] != "verified" else 0
+        return 1 if args.command in ("learn","revise") and result["status"] != "verified" else 0
     except (lg.LedgerError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"lesson-agent: {exc}", file=sys.stderr)
         return 2

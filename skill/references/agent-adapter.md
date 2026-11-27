@@ -1,4 +1,4 @@
-# Persistent agent adapter (0.4.0)
+# Persistent agent adapter (0.6.0)
 
 The adapter uses the same ledger as lesson_gate.py. It runs with Python 3.11+
 and uses the standard library. Verification requires Linux Bubblewrap; the
@@ -18,11 +18,45 @@ python3 "$AGENT" learn --scope project:demo --category broken_output \
 ```
 
 Supported kinds: contains, forbid, prefix, suffix, json-key (top-level JSON
-object key). Rules are literal and case-sensitive. Use --rule and --value
+object key), contains-ci, forbid-ci, min-chars, max-chars. The -ci rules use
+Unicode NFKC normalization and case folding. Other text matches are literal
+and case-sensitive. Length limits count Unicode code points, not graphemes;
+values must be integers from 1 to 4096. Use --rule and --value
 together; omit both to record a correction that requires a custom control.
 A nonzero learn exit means the lesson is not verified or an error occurred.
 An escaped recurrence with the same control cannot silently be re-certified.
 Keep task scopes specific to avoid imposing incompatible output contracts.
+
+## Revise existing lessons and suggest possible recurrences
+
+Use the original full lesson ID to attach or revise a declarative control
+without creating a duplicate correction or adding a false repeat event:
+
+    python3 "$AGENT" revise LESSON_ID --rule forbid-ci --value TODO
+
+If an escaped recurrence requires review, an unchanged control cannot be
+re-certified. The trusted host must approve all control revisions. Changes
+to checker or fixture bytes after promotion invalidate the control until
+explicit re-promotion.
+
+To identify related lessons before recording a correction:
+
+    python3 "$AGENT" suggest --scope project:demo --expected "No placeholder" --actual "Placeholder appeared"
+
+The suggestions are ranked by normalized token overlap of expected and actual
+behavior. They are not semantic equivalence judgments; the host must confirm
+whether to record a new lesson or report recurrence of an existing ID.
+
+## Platform-neutral delivery audit
+
+    python3 "$AGENT" audit --scope project:demo --artifact staged.txt
+
+This checks a private snapshot of the actual candidate and returns a JSON
+object with allowed, sha256, blocked_ids, and unverified_ids. Exit 0 means
+delivery is allowed; nonzero must not release the candidate. The trusted
+host must release only bytes whose SHA-256 matches the returned digest.
+Candidates are limited to 16 MiB. Use --anchor to require a trusted ledger
+checkpoint. No particular agent platform is needed.
 
 ## Recall across sessions
 
@@ -61,6 +95,12 @@ The default budget is 3 attempts, with a maximum of 5. Worker failures and
 malformed responses are recorded without raw output, and are not retried.
 Unrunnable checks or unresolved lessons block delivery. Only successful
 candidate bytes go to stdout; diagnostic messages go to stderr.
+
+The adapter compares the complete ledger digest before and after each worker
+call, even without a checkpoint. Any change, including legitimate concurrent
+writes, blocks the task and requires a fresh session. This detects changes
+but does not repair a damaged ledger or prevent a worker from restoring the
+original bytes before inspection.
 
 The worker is a trusted host-configured process, not a sandboxed checker.
 Use OS-level permissions or a separate service/container to prevent workers

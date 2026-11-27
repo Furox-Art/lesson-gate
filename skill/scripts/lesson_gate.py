@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -322,6 +322,8 @@ def check_material(check: dict):
     contents = [p.read_bytes() for p in paths]
     if contents[1] == contents[2]:
         raise LedgerError("fixture contents must differ")
+    if "control_hash" in check and control_hash(contents) != check["control_hash"]:
+        raise LedgerError("control files changed since promotion; explicit re-promotion required")
     material = {"check": check, "files": [hashlib.sha256(data).hexdigest() for data in contents],
                 "python": sys.version, "protocol": 2}
     return hashlib.sha256(canonical(material).encode("utf-8")).hexdigest(), contents

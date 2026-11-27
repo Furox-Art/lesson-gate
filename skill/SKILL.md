@@ -17,11 +17,15 @@ A mistake is not learned because it was written down. It is learned only when an
 
 Only `verified` counts as learned. `preflight` exits 1 while any matched lesson is not verified unless the caller passes `--allow-unverified` and states why in the answer.
 
-## Persistent agent adapter (0.4.0)
+## Persistent agent adapter (0.6.0)
 
 The host can use the platform-neutral `scripts/lesson_agent.py` adapter
 for structured correction capture, automatic declarative controls, ranked
 persistent recall, bounded candidate repair, and optional trusted checkpoints.
+Use revise to update an existing control, suggest to find potentially related
+lessons, and audit to check an actual staged artifact and obtain its digest.
+Never deliver different bytes from the audited candidate. Similarity scores
+are suggestions only; confirm recurrence before linking lessons.
 See [agent adapter](references/agent-adapter.md) for the executable protocol.
 
 The host must supply the candidate-generation worker and enforce the delivery

@@ -152,6 +152,91 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(r.returncode,2)
         self.assertEqual(r.stdout,"")
 
+    def test_suggest_preserves_original_ids(self):
+        first=json.loads(self.learn(expected="Do not overwrite configuration",actual="Configuration overwritten",rule=None).stdout)["id"]
+        self.learn(expected="Use correct version",actual="Version wrong",rule=None)
+        r=self.call("suggest","--scope","project:demo","--expected","Never overwrite configuration",
+                    "--actual","Configuration overwritten")
+        self.assertEqual(r.returncode,0,r.stderr)
+        rows=json.loads(r.stdout)
+        self.assertEqual(rows[0]["id"],first)
+        self.assertGreater(rows[0]["score"],0)
+        self.assertEqual(len(json.loads(self.call("recall","--scope","project:demo").stdout)),2)
+
+    def test_worker_cannot_clear_ledger_without_anchor(self):
+        r=self.call("learn","--scope","project:elsewhere","--expected","a","--actual","b")
+        self.assertEqual(r.returncode,1)
+        worker=self.worker(f"from pathlib import Path; import json; Path({str(self.store/'events.jsonl')!r}).write_text(''); print(json.dumps({{'candidate':'unreviewed'}}))")
+        r=self.task(worker)
+        self.assertEqual(r.returncode,2)
+        self.assertEqual(r.stdout,"")
+        self.assertIn("ledger changed",r.stderr)
+
+    def test_audit_missing_file_fails(self):
+        r=self.call("audit","--scope","project:demo","--artifact",self.root/"missing")
+        self.assertEqual(r.returncode,2)
+
+    @unittest.skipUnless(SANDBOX_AVAILABLE,"Linux sandbox required")
+    def test_revise_open_lesson_in_place(self):
+        r=self.learn(rule=None)
+        lid=json.loads(r.stdout)["id"]
+        r=self.call("revise",lid,"--rule","forbid","--value","BAD")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(r.stdout)["id"],lid)
+        rows=json.loads(self.call("recall","--scope","project:demo").stdout)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["repeats"],0)
+
+    @unittest.skipUnless(SANDBOX_AVAILABLE,"Linux sandbox required")
+    def test_audit_returns_hash_and_blocked_id(self):
+        import hashlib
+        lid=json.loads(self.learn().stdout)["id"]
+        p=self.root/"candidate"
+        p.write_text("BAD",encoding="utf-8")
+        r=self.call("audit","--scope","project:demo","--artifact",p)
+        self.assertEqual(r.returncode,1,r.stderr)
+        result=json.loads(r.stdout)
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["blocked_ids"],[lid])
+        self.assertEqual(result["sha256"],hashlib.sha256(b"BAD").hexdigest())
+        p.write_text("good",encoding="utf-8")
+        r=self.call("audit","--scope","project:demo","--artifact",p)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertTrue(json.loads(r.stdout)["allowed"])
+
+    @unittest.skipUnless(SANDBOX_AVAILABLE,"Linux sandbox required")
+    def test_control_mutation_requires_explicit_revision(self):
+        lid=json.loads(self.learn().stdout)["id"]
+        checker=next((self.store/"controls").rglob("checker.py"))
+        checker.write_text(checker.read_text()+"\n# unauthorized modification\n",encoding="utf-8")
+        p=self.root/"candidate"
+        p.write_text("good",encoding="utf-8")
+        r=self.call("audit","--scope","project:demo","--artifact",p)
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertIn(lid,json.loads(r.stdout)["unverified_ids"])
+
+    @unittest.skipUnless(SANDBOX_AVAILABLE,"Linux sandbox required")
+    def test_unicode_case_and_length_rules(self):
+        for i,(rule,value,good,bad) in enumerate([
+                ("contains-ci","STRASSE","Straße","Street"),
+                ("forbid-ci","BAD","good","ＢＡＤ"),
+                ("min-chars","3","abc","ab"),
+                ("max-chars","3","abc","abcd")]):
+            scope=f"project:rule{i}"
+            r=self.call("learn","--scope",scope,"--expected",f"rule {i}","--actual","bad",
+                        "--rule",rule,"--value",value)
+            self.assertEqual(r.returncode,0,r.stderr)
+            p=self.root/"candidate"
+            for text,code in [(good,0),(bad,1)]:
+                p.write_text(text,encoding="utf-8")
+                r=self.call("audit","--scope",scope,"--artifact",p)
+                self.assertEqual(r.returncode,code,r.stderr)
+
+    def test_invalid_length_rules_fail_without_learning(self):
+        r=self.learn(rule="max-chars",value="99999")
+        self.assertEqual(r.returncode,2)
+        self.assertFalse((self.store/"events.jsonl").exists())
+
     def test_attempt_bound(self):
         worker=self.worker("raise RuntimeError('must not execute')")
         self.assertEqual(self.task(worker,attempts=6).returncode,2)

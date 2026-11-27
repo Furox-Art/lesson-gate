@@ -20,6 +20,19 @@ python3 skill/scripts/lesson_gate.py guard --scope project:demo --label answer -
 
 For chat hosts and file-producing agents, implement the event and delivery contract in [host integration](skill/references/host-integration.md). The CLI cannot intercept a host that never invokes it. This is external behavioral adaptation, not model-weight training.
 
+## General-purpose learning engine (0.6.0)
+
+The platform-neutral adapter now supports nine declarative control types,
+revision of an existing lesson by ID, ranked suggestions for related
+corrections, and a standalone JSON delivery audit with an output digest.
+Promoted checker and fixture bytes are pinned to their recorded hashes.
+The candidate-worker loop rejects ledger changes during generation even
+without a configured checkpoint. See the [agent adapter](skill/references/agent-adapter.md).
+
+These are host-enforced controls. Similarity suggestions are lexical, not
+automatic semantic merging, and a trusted host must approve revisions and
+protect the ledger from direct writes.
+
 ## Agent integrations (0.5.0)
 
 Lesson-Gate is an independent mistake-prevention and verification engine, not
