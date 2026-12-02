@@ -489,11 +489,15 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("promote", lid, "--positive", pos, "--negative", neg).returncode, 0)
         self.assertEqual(self.cli("verify").returncode, 1)
 
-    @unittest.skipIf(sys.platform == "linux", "non-Linux behavior only")
     def test_no_sandbox_fails_closed(self):
         lid = self.add()
         self.promote(lid)
-        self.assertEqual(run_cli("verify","--store",str(self.store)).returncode,1)
+        # An empty PATH makes shutil.which("bwrap") fail inside the CLI, so this
+        # exercises the fail-closed branch on every platform, including Linux CI.
+        nobin = Path(self.tmp.name) / "nobin"
+        nobin.mkdir()
+        env = dict(os.environ, PATH=str(nobin))
+        self.assertEqual(run_cli("verify","--store",str(self.store),env=env).returncode,1)
 
 
 class LearningLoopTests(Base):
