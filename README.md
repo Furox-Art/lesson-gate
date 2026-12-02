@@ -9,7 +9,7 @@ Deterministic mistake ledger for AI agents. A mistake is recorded once; it count
 
 ## Install
 
-Version **0.6.0** is available from both registries:
+Version **0.6.1** is available from both registries:
 
 ```bash
 npm install -g lesson-gate        # requires Python 3.11+ locally

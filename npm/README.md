@@ -5,7 +5,7 @@
 
 Deterministic mistake ledger for AI agents. A mistake is recorded once; it counts as learned only when an executable check proves it: the positive command exits 0 and the negative fixture exits exactly 1. Status never depends on a model's claim.
 
-This npm package is a thin launcher for the [upstream Python implementation](https://github.com/Furox-Art/lesson-gate). It bundles `lesson_gate.py` (v0.6.0) and runs it with a locally installed Python interpreter. No npm dependencies are required.
+This npm package is a thin launcher for the [upstream Python implementation](https://github.com/Furox-Art/lesson-gate). It bundles `lesson_gate.py` (v0.6.1) and runs it with a locally installed Python interpreter. No npm dependencies are required.
 
 ## Requirements
 
