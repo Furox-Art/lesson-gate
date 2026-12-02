@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lesson-gate"
+version = "0.6.0"
+description = "Deterministic mistake ledger for AI agents - a lesson counts as learned only when an executable check proves it"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Furox-Art" }]
+keywords = ["ai-agent", "verification", "ledger", "testing", "deterministic", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/Furox-Art/lesson-gate"
+Repository = "https://github.com/Furox-Art/lesson-gate.git"
+Issues = "https://github.com/Furox-Art/lesson-gate/issues"
+
+[project.scripts]
+lesson-gate = "lesson_gate.cli:main"
+lesson_gate = "lesson_gate.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]

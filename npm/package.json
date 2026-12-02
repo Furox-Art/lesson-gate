@@ -1,0 +1,37 @@
+{
+  "name": "lesson-gate",
+  "version": "0.6.0",
+  "description": "Deterministic mistake ledger for AI agents - a lesson counts as learned only when an executable check proves it",
+  "license": "MIT",
+  "author": "Furox-Art",
+  "homepage": "https://github.com/Furox-Art/lesson-gate#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Furox-Art/lesson-gate.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Furox-Art/lesson-gate/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "verification",
+    "ledger",
+    "testing",
+    "deterministic",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "lesson-gate": "bin/lesson-gate.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

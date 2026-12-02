@@ -2,6 +2,22 @@
 
 Deterministic mistake ledger for AI agents. A mistake is recorded once; it counts as learned only when an executable check proves it: the same Python checker exits 0 on the good fixture and exactly 1 on the bad fixture. Status never depends on a model's claim.
 
+[![npm version](https://img.shields.io/npm/v/lesson-gate.svg)](https://www.npmjs.com/package/lesson-gate)
+[![PyPI version](https://img.shields.io/pypi/v/lesson-gate.svg)](https://pypi.org/project/lesson-gate/)
+[![tests](https://github.com/Furox-Art/lesson-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/Furox-Art/lesson-gate/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+## Install
+
+Version **0.6.0** is available from both registries:
+
+```bash
+npm install -g lesson-gate        # requires Python 3.11+ locally
+pip install lesson-gate           # pure Python, standard library only
+```
+
+Both commands provide `lesson-gate`; the PyPI package also provides `lesson_gate` and `python -m lesson_gate`.
+
 ## Active learning loop (0.3.0)
 
 A host can enforce the following lifecycle instead of relying on the agent to remember to call the skill.

@@ -1,0 +1,904 @@
+#!/usr/bin/env python3
+"""lesson-gate: a deterministic mistake ledger.
+
+A lesson is not learned because it was written down. It is learned only when
+an executable check proves it: the positive command exits 0 and the negative
+fixture exits non-zero.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import time
+import tempfile
+from contextlib import contextmanager
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+VERSION = "0.6.0"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+
+TRIGGERS = ("correction", "command_failure", "ci_failure", "self_audit")
+SCOPE_KINDS = ("user", "project", "repo")
+CATEGORIES = (
+    "unverified_claim",
+    "overwrite",
+    "guessed_value",
+    "ignored_instruction",
+    "broken_output",
+    "missing_test",
+    "scope_creep",
+    "other",
+)
+STATUS_ORDER = {"open": 0, "promoted": 1, "verified": 2}
+
+
+class LedgerError(Exception):
+    pass
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def normalize_text(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def compute_id(scope_kind: str, scope_value: str, category: str, expected: str, actual: str) -> str:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "scope": {"kind": scope_kind, "value": scope_value},
+        "category": category,
+        "expected": normalize_text(expected),
+        "actual": normalize_text(actual),
+    }
+    return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
+
+
+def compute_signature(category: str, expected: str) -> str:
+    material = category + "\n" + normalize_text(expected)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def resolve_store(store_arg: str | None) -> Path:
+    if store_arg:
+        return Path(store_arg).expanduser()
+    env = os.environ.get("LESSON_GATE_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".qoder" / "lesson-gate"
+
+
+def events_path(store: Path) -> Path:
+    return store / "events.jsonl"
+
+
+def append_event(store: Path, event: dict, dry_run: bool) -> None:
+    if dry_run:
+        print(f"dry-run: would append to {events_path(store)}: {canonical(event)}")
+        return
+    store.mkdir(parents=True, exist_ok=True)
+    with open(events_path(store), "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(canonical(event) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+@contextmanager
+def ledger_lock(store: Path):
+    store.mkdir(parents=True, exist_ok=True)
+    with open(store / ".lock", "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            if not handle.tell():
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            deadline = time.monotonic() + 180
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise LedgerError("ledger lock timeout")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def validate_event(e, seen, checks):
+    def need(ok, msg):
+        if not ok:
+            raise LedgerError(msg)
+    def digest(x):
+        return isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) is not None
+    def nonempty(x):
+        return isinstance(x, str) and bool(x.strip())
+    need(isinstance(e, dict), "event is not an object")
+    kind = e.get("kind")
+    fields = {"lesson": {"signature","scope","trigger","category","expected","actual","evidence","keywords"},
+              "repeat": set(), "blocked": set(), "check": {"positive","negative","cwd"},
+              "proof": {"positive_exit","negative_exit","ok"}}
+    need(isinstance(kind,str) and kind in fields, "unknown event kind")
+    required = {"v","kind","at","id"} | fields[kind]
+    need(required <= e.keys() <= required | ({"check_hash"} if kind == "proof" else {"control_hash", "target"} if kind == "check" else set()), "invalid fields")
+    need(type(e["v"]) is int and e["v"] == SCHEMA_VERSION, "invalid version")
+    need(isinstance(e["at"],str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",e["at"]) is not None, "invalid timestamp")
+    try:
+        datetime.strptime(e["at"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise LedgerError("invalid timestamp") from exc
+    lid=e["id"]
+    need(digest(lid), "invalid id")
+    if kind == "lesson":
+        sc=e["scope"]
+        need(lid not in seen, "duplicate lesson")
+        need(isinstance(sc,dict) and set(sc)=={"kind","value"} and sc["kind"] in SCOPE_KINDS and nonempty(sc["value"]), "invalid scope")
+        need(e["trigger"] in TRIGGERS and e["category"] in CATEGORIES, "invalid trigger/category")
+        need(nonempty(e["expected"]) and nonempty(e["actual"]) and isinstance(e["evidence"],str), "invalid lesson text")
+        need(isinstance(e["keywords"],list) and all(isinstance(x,str) for x in e["keywords"]), "invalid keywords")
+        need(lid==compute_id(sc["kind"],sc["value"],e["category"],e["expected"],e["actual"]), "id mismatch")
+        need(e["signature"]==compute_signature(e["category"],e["expected"]), "signature mismatch")
+        seen.add(lid)
+    else:
+        need(lid in seen, "unknown lesson")
+        if kind=="check":
+            need(nonempty(e["positive"]) and nonempty(e["negative"]), "invalid commands")
+            need(e["cwd"] is None or nonempty(e["cwd"]), "invalid cwd")
+            if "control_hash" in e:
+                need(digest(e["control_hash"]), "invalid control hash")
+            if "target" in e:
+                need(e["target"] in ("fixture", "output"), "invalid check target")
+            checks.add(lid)
+        elif kind=="proof":
+            need(lid in checks, "proof without check")
+            pos,neg=e["positive_exit"],e["negative_exit"]
+            need(all(x is None or type(x) is int for x in (pos,neg)) and type(e["ok"]) is bool, "invalid proof types")
+            if "check_hash" in e:
+                need(digest(e["check_hash"]), "invalid check hash")
+                need(not e["ok"] or (pos==0 and neg==1), "inconsistent proof")
+            else:
+                need(e["ok"]==(pos==0 and neg is not None and neg!=0), "inconsistent legacy proof")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LedgerError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load_events(store: Path) -> list[dict]:
+    path = events_path(store)
+    if not path.exists():
+        return []
+    events: list[dict] = []
+    seen, checks = set(), set()
+    with open(path, "r", encoding="utf-8") as handle:
+        for number, raw in enumerate(handle, 1):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw, object_pairs_hook=unique_object)
+            except json.JSONDecodeError as exc:
+                raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
+            try:
+                validate_event(event, seen, checks)
+            except LedgerError as exc:
+                raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
+            events.append(event)
+    return events
+
+
+def fold(events: list[dict]) -> dict[str, dict]:
+    lessons: dict[str, dict] = {}
+    repeats: Counter[str] = Counter()
+    last_repeat: dict[str, int] = {}
+    blocked: Counter[str] = Counter()
+    checks: dict[str, tuple[int, dict]] = {}
+    proofs: dict[str, tuple[int, dict]] = {}
+    for index, event in enumerate(events):
+        kind = event.get("kind")
+        lesson_id = event.get("id")
+        if kind == "lesson" and isinstance(lesson_id, str):
+            lessons.setdefault(lesson_id, event)
+        elif kind == "repeat" and isinstance(lesson_id, str):
+            repeats[lesson_id] += 1
+            last_repeat[lesson_id] = index
+        elif kind == "blocked" and isinstance(lesson_id, str):
+            blocked[lesson_id] += 1
+        elif kind == "check" and isinstance(lesson_id, str):
+            checks[lesson_id] = (index, event)
+        elif kind == "proof" and isinstance(lesson_id, str):
+            proofs[lesson_id] = (index, event)
+
+    rows: dict[str, dict] = {}
+    for lesson_id, lesson in lessons.items():
+        check_entry = checks.get(lesson_id)
+        proof_entry = proofs.get(lesson_id)
+        needs_review = check_entry is not None and last_repeat.get(lesson_id, -1) > check_entry[0]
+        if check_entry is None:
+            status = "open"
+        elif (
+            not needs_review
+            and proof_entry is not None
+            and proof_entry[0] > check_entry[0]
+            and proof_entry[1].get("ok") is True
+            and proof_entry[1].get("check_hash") is not None
+            and proof_entry[1]["check_hash"] == check_fingerprint(check_entry[1])
+        ):
+            status = "verified"
+        else:
+            status = "promoted"
+        rows[lesson_id] = {
+            "lesson": lesson,
+            "check": check_entry[1] if check_entry else None,
+            "proof": proof_entry[1] if proof_entry else None,
+            "status": status,
+            "repeats": repeats[lesson_id],
+            "needs_review": needs_review,
+            "blocked_attempts": blocked[lesson_id],
+        }
+    return rows
+
+
+def parse_scope(text: str) -> tuple[str, str]:
+    if ":" not in text:
+        raise LedgerError("scope must be kind:value, e.g. user:global or repo:owner/name")
+    kind, value = text.split(":", 1)
+    kind = kind.strip()
+    value = value.strip()
+    if kind not in SCOPE_KINDS:
+        raise LedgerError(f"unknown scope kind {kind!r}; use one of {', '.join(SCOPE_KINDS)}")
+    if not value:
+        raise LedgerError("scope value must not be empty")
+    return kind, value
+
+
+def split_command(command: str) -> list[str]:
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError as exc:
+        raise LedgerError(f"cannot parse command {command!r}: {exc}") from exc
+    if not parts:
+        raise LedgerError("command must not be empty")
+    return parts
+
+
+def check_inputs(check: dict):
+    pos, neg = split_command(check["positive"]), split_command(check["negative"])
+    if len(pos) != 3 or len(neg) != 3 or pos[:2] != neg[:2] or pos[2] == neg[2]:
+        raise LedgerError("use the same Python checker with distinct final fixture arguments")
+    exe = shutil.which(pos[0])
+    if not exe or Path(exe).resolve() != Path(sys.executable).resolve():
+        raise LedgerError("checker must use the same Python interpreter as lesson-gate")
+    base = Path(check.get("cwd") or os.getcwd())
+    paths = [(base / arg).resolve() for arg in (pos[1], pos[2], neg[2])]
+    if not all(p.is_file() for p in paths):
+        raise LedgerError("checker and both fixtures must exist as files")
+    if len(set(paths)) != 3 or paths[1].read_bytes() == paths[2].read_bytes():
+        raise LedgerError("checker and fixtures must be distinct; fixture contents must differ")
+    return paths
+
+
+def control_hash(contents):
+    return hashlib.sha256(canonical([hashlib.sha256(data).hexdigest() for data in contents]).encode("utf-8")).hexdigest()
+
+
+def check_material(check: dict):
+    paths = check_inputs(check)
+    contents = [p.read_bytes() for p in paths]
+    if contents[1] == contents[2]:
+        raise LedgerError("fixture contents must differ")
+    if "control_hash" in check and control_hash(contents) != check["control_hash"]:
+        raise LedgerError("control files changed since promotion; explicit re-promotion required")
+    material = {"check": check, "files": [hashlib.sha256(data).hexdigest() for data in contents],
+                "python": sys.version, "protocol": 2}
+    return hashlib.sha256(canonical(material).encode("utf-8")).hexdigest(), contents
+
+
+def check_fingerprint(check: dict) -> str | None:
+    try:
+        return check_material(check)[0]
+    except (LedgerError, OSError):
+        return None
+
+
+
+def run_checker(paths, fixture_index, timeout, trusted):
+    checker, fixture = paths[0], paths[fixture_index]
+    exe = str(Path(sys.executable).resolve())
+    if trusted:
+        command = [sys.executable, "-I", str(checker), str(fixture)]
+        env = None
+        cwd = str(checker.parent)
+    else:
+        if sys.platform != "linux" or not shutil.which("bwrap"):
+            return None, "sandbox unavailable: Linux bubblewrap required; use --trusted-execution only for trusted checks"
+        runtime = [p for p in ("/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache") if Path(p).exists()]
+        # GitHub Actions installs Python in a version-specific runtime directory.
+        prefix = Path(sys.base_prefix).resolve()
+        if prefix.is_relative_to("/opt/hostedtoolcache/Python") and Path(exe).is_relative_to(prefix):
+            runtime.append(str(prefix))
+        if not any(Path(exe).is_relative_to(p) for p in runtime):
+            return None, "sandbox requires Python installed under a supported runtime path"
+        command = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+                   "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/work",
+                   "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin",
+                   "--setenv", "LANG", "C.UTF-8"]
+        for path in runtime:
+            command += ["--ro-bind", path, path]
+        command += ["--ro-bind", str(checker), "/work/checker.py",
+                    "--ro-bind", str(fixture), "/work/fixture",
+                    "--chdir", "/work", "--", exe, "-I", "/work/checker.py", "/work/fixture"]
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        cwd = None
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    if result.stderr.startswith("bwrap:") or "Traceback (most recent call last):" in result.stderr:
+        return None, result.stderr[-500:].strip()
+    return result.returncode, result.stderr[-500:].strip()
+
+
+
+def keyword_tokens(text: str) -> set[str]:
+    return {token.casefold() for token in re.findall(r"[\w-]+", text, re.UNICODE)}
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    scope_kind, scope_value = parse_scope(args.scope)
+    expected = normalize_text(args.expected)
+    actual = normalize_text(args.actual)
+    if not expected:
+        raise LedgerError("--expected must not be empty")
+    if not actual:
+        raise LedgerError("--actual must not be empty")
+    keywords = [item.strip().casefold() for item in args.keywords.split(",") if item.strip()]
+    lesson_id = compute_id(scope_kind, scope_value, args.category, expected, actual)
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    if lesson_id in rows:
+        append_event(
+            store,
+            {"v": SCHEMA_VERSION, "kind": "repeat", "at": now_utc(), "id": lesson_id},
+            args.dry_run,
+        )
+        print(f"repeat id={lesson_id} count={rows[lesson_id]['repeats'] + 1}")
+        return EXIT_OK
+    event = {
+        "v": SCHEMA_VERSION,
+        "kind": "lesson",
+        "at": now_utc(),
+        "id": lesson_id,
+        "signature": compute_signature(args.category, expected),
+        "scope": {"kind": scope_kind, "value": scope_value},
+        "trigger": args.trigger,
+        "category": args.category,
+        "expected": expected,
+        "actual": actual,
+        "evidence": args.evidence,
+        "keywords": keywords,
+    }
+    append_event(store, event, args.dry_run)
+    print(f"add id={lesson_id} status=open")
+    return EXIT_OK
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    if args.id not in rows:
+        raise LedgerError(f"unknown lesson id: {args.id}")
+    cwd = str(Path.cwd().resolve())
+    if args.cwd:
+        cwd_path = Path(args.cwd).expanduser().resolve()
+        if not cwd_path.is_dir():
+            raise LedgerError(f"--cwd is not a directory: {cwd_path}")
+        cwd = str(cwd_path)
+    event = {
+        "v": SCHEMA_VERSION,
+        "kind": "check",
+        "at": now_utc(),
+        "id": args.id,
+        "positive": args.positive,
+        "negative": args.negative,
+        "cwd": cwd,
+        "target": args.target,
+    }
+    _, contents = check_material(event)
+    event["control_hash"] = control_hash(contents)
+    previous = rows[args.id]
+    if previous["needs_review"] and previous["check"].get("control_hash") == event["control_hash"]:
+        raise LedgerError("recurrence requires a revised checker or fixture; unchanged control rejected")
+    append_event(store, event, args.dry_run)
+    print(f"promote id={args.id} status=promoted")
+    return EXIT_OK
+
+
+def scoped_rows(rows, scopes):
+    requested = [parse_scope(scope) for scope in scopes or []]
+    return {lid: row for lid, row in rows.items()
+            if not requested or row["lesson"]["scope"]["kind"] == "user"
+            or (row["lesson"]["scope"]["kind"], row["lesson"]["scope"]["value"]) in requested}
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    store = resolve_store(args.store)
+    rows = scoped_rows(fold(load_events(store)), getattr(args, "scope", None))
+    checks = sorted(
+        ((lesson_id, row) for lesson_id, row in rows.items() if row["check"] is not None),
+        key=lambda item: item[0],
+    )
+    if not checks:
+        print("verify: no checks registered")
+        return EXIT_OK
+    if args.dry_run:
+        for lesson_id, row in checks:
+            check = row["check"]
+            print(
+                f"dry-run: would verify id={lesson_id} "
+                f"positive={check['positive']!r} negative={check['negative']!r}"
+            )
+        print("dry-run: no commands executed, no proof written")
+        return EXIT_OK
+
+    results = []
+    failures = 0
+    for lesson_id, row in checks:
+        check = row["check"]
+        if row["needs_review"]:
+            print(f"FAIL id={lesson_id} recurrence requires revised control and promotion")
+            failures += 1
+            continue
+        fingerprint = None
+        try:
+            fingerprint, contents = check_material(check)
+            # Run both tests against an immutable-in-intent snapshot, not changing host inputs.
+            with tempfile.TemporaryDirectory(prefix="lesson-gate-check-") as temp:
+                root = Path(temp)
+                checker, fixture = root / "checker.py", root / "fixture"
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(contents[1])
+                positive_exit, positive_error = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(contents[2])
+                negative_exit, negative_error = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+        except (LedgerError, OSError) as exc:
+            positive_exit = negative_exit = None
+            positive_error, negative_error = str(exc), ""
+        ok = fingerprint is not None and fingerprint == check_fingerprint(check) and positive_exit == 0 and negative_exit == 1
+        if not ok:
+            failures += 1
+        reason = positive_error or negative_error
+        suffix = f" reason={reason}" if reason else ""
+        print(
+            f"{'PASS' if ok else 'FAIL'} id={lesson_id} "
+            f"positive={positive_exit} negative={negative_exit}{suffix}"
+        )
+        results.append((lesson_id, positive_exit, negative_exit, ok, fingerprint))
+
+    if not args.dry_run:
+        for lesson_id, positive_exit, negative_exit, ok, fingerprint in results:
+            append_event(
+                store,
+                {
+                    "v": SCHEMA_VERSION,
+                    "kind": "proof",
+                    "at": now_utc(),
+                    "id": lesson_id,
+                    "positive_exit": positive_exit,
+                    "negative_exit": negative_exit,
+                    "ok": ok,
+                    "check_hash": fingerprint or "0" * 64,
+                },
+                False,
+            )
+    return EXIT_FAIL if failures else EXIT_OK
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    requested = [parse_scope(scope) for scope in args.scope] if args.scope else []
+    tokens = keyword_tokens(args.text or "")
+    phrase = " " + " ".join(re.findall(r"[\w-]+", (args.text or "").casefold())) + " "
+    matched: list[tuple[str, dict]] = []
+    for lesson_id, row in rows.items():
+        lesson = row["lesson"]
+        scope = lesson.get("scope") or {}
+        scope_kind = scope.get("kind")
+        scope_value = scope.get("value")
+        if requested and scope_kind != "user" and (scope_kind, scope_value) not in requested:
+            continue
+        keywords = [str(item).casefold() for item in lesson.get("keywords") or []]
+        if tokens and keywords and not any(" " + " ".join(re.findall(r"[\w-]+", item)) + " " in phrase for item in keywords):
+            continue
+        matched.append((lesson_id, row))
+
+    matched.sort(
+        key=lambda item: (
+            STATUS_ORDER[item[1]["status"]],
+            str(item[1]["lesson"].get("category", "")),
+            item[0],
+        )
+    )
+    limit = args.limit
+    shown = matched if limit == 0 else matched[:limit]
+    for lesson_id, row in shown:
+        lesson = row["lesson"]
+        scope = lesson.get("scope") or {}
+        print(
+            f"[{row['status'].upper()}] id={lesson_id[:12]} "
+            f"category={lesson.get('category')} scope={scope.get('kind')}:{scope.get('value')} "
+            f"repeats={row['repeats']} blocked={row['blocked_attempts']}"
+        )
+        print(f"  expected: {lesson.get('expected')}")
+        if row["needs_review"]:
+            print("  recurrence: revised control required before verification")
+        check = row["check"]
+        if check is None:
+            print("  check: none")
+        else:
+            print(f"  check+: {check['positive']}")
+            print(f"  check-: {check['negative']}")
+    if limit and len(matched) > limit:
+        print(f"... {len(matched) - limit} more matched; use --limit 0")
+    unverified = [item for item in matched if item[1]["status"] != "verified"]
+    if unverified and not args.allow_unverified:
+        print(f"preflight: {len(unverified)} matched lesson(s) are not verified")
+        return EXIT_FAIL
+    return EXIT_OK
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    by_status = Counter(row["status"] for row in rows.values())
+    by_category = Counter(str(row["lesson"].get("category")) for row in rows.values())
+    signature_counts: Counter[str] = Counter()
+    for row in rows.values():
+        signature = str(row["lesson"].get("signature", ""))
+        signature_counts[signature] += 1 + row["repeats"]
+    top = sorted(signature_counts.items(), key=lambda item: (-item[1], item[0]))[:10]
+    payload = {
+        "lessons": len(rows),
+        "by_status": {key: by_status[key] for key in sorted(by_status)},
+        "by_category": {key: by_category[key] for key in sorted(by_category)},
+        "repeat_events": sum(row["repeats"] for row in rows.values()),
+        "review_required_ids": sorted(lid for lid, row in rows.items() if row["needs_review"]),
+        "blocked_attempts": sum(row["blocked_attempts"] for row in rows.values()),
+        "top_signatures": [{"signature": key, "count": value} for key, value in top],
+        "open_ids": sorted(lesson_id for lesson_id, row in rows.items() if row["status"] == "open"),
+    }
+    if args.as_json:
+        print(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    else:
+        status_text = " ".join(f"{key}={payload['by_status'][key]}" for key in payload["by_status"])
+        print(f"lessons={payload['lessons']} {status_text} repeats={payload['repeat_events']}")
+        for key in payload["by_category"]:
+            print(f"category {key}={payload['by_category'][key]}")
+        for item in payload["top_signatures"]:
+            print(f"signature {item['signature'][:12]} count={item['count']}")
+    return EXIT_OK
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    selected = [
+        (lesson_id, row)
+        for lesson_id, row in rows.items()
+        if row["status"] == "verified" or (args.include_open and row["status"] != "verified")
+    ]
+    selected.sort(key=lambda item: (str(item[1]["lesson"].get("category", "")), item[0]))
+    print("## lesson-gate rules")
+    if not selected:
+        print("")
+        print("No lessons exported.")
+        return EXIT_OK
+    for lesson_id, row in selected:
+        lesson = row["lesson"]
+        print(
+            f"- [{lesson.get('category')}] {lesson.get('expected')} "
+            f"(id {lesson_id[:12]}, {row['status']})"
+        )
+        check = row["check"]
+        if check is not None:
+            print(f"  - check+: {check['positive']}")
+            print(f"  - check-: {check['negative']}")
+    return EXIT_OK
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    scope_kind, scope_value = parse_scope(args.scope)
+    if not normalize_text(args.label):
+        raise LedgerError("run requires a nonempty, nonsecret label")
+    command = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
+    if not command:
+        raise LedgerError("run requires a command after --")
+    # Validate the ledger before executing the explicitly supplied host command.
+    store = resolve_store(args.store)
+    if not (store / ".lock").exists():
+        load_events(store)
+    with ledger_lock(store):
+        fold(load_events(store))
+    try:
+        code = subprocess.run(command, shell=False, stdout=getattr(args, "output", None)).returncode
+    except OSError as exc:
+        print(f"run: {exc}", file=sys.stderr)
+        code = 127
+    if code != 0:
+        # Do not copy command arguments or output into the ledger: they may contain secrets.
+        label = normalize_text(args.label)
+        if not label:
+            raise LedgerError("run requires a nonempty, nonsecret label")
+        record = argparse.Namespace(
+            scope=f"{scope_kind}:{scope_value}", trigger=args.trigger,
+            category="other", expected=f"{label} exits 0",
+            actual=f"{label} exits {code}", evidence=f"exit={code}",
+            keywords="", store=args.store, dry_run=False)
+        with ledger_lock(store):
+            cmd_add(record)
+    return code if code >= 0 else 128 - code
+
+
+def cmd_recur(args):
+    store = resolve_store(args.store)
+    rows = fold(load_events(store))
+    if args.id not in rows:
+        raise LedgerError(f"unknown lesson id: {args.id}")
+    append_event(store, {"v": SCHEMA_VERSION, "kind": "repeat", "at": now_utc(),
+                         "id": args.id}, args.dry_run)
+    print(f"recurrence id={args.id} count={rows[args.id]['repeats'] + 1}; review required")
+    return EXIT_OK
+
+
+def verify_output(args):
+    store = resolve_store(args.store)
+    rows = scoped_rows(fold(load_events(store)), args.scope)
+    active = [(lid, row) for lid, row in sorted(rows.items())
+              if row["check"] and row["check"].get("target") == "output"]
+    if not active:
+        return EXIT_OK
+    if not args.artifact:
+        print("delivery: output checks require --artifact or guard")
+        return EXIT_FAIL
+    path = Path(args.artifact)
+    if not path.is_file():
+        print("delivery: staged output is missing")
+        return EXIT_FAIL
+    with path.open("rb") as handle:
+        payload = handle.read(16 * 1024 * 1024 + 1)
+    if len(payload) > 16 * 1024 * 1024:
+        print("delivery: staged output exceeds 16 MiB")
+        return EXIT_FAIL
+    failed = False
+    for lid, row in active:
+        if row["status"] != "verified":
+            failed = True
+            continue
+        try:
+            fingerprint, contents = check_material(row["check"])
+            if fingerprint != row["proof"]["check_hash"]:
+                raise LedgerError("checker changed after verification")
+            with tempfile.TemporaryDirectory(prefix="lesson-gate-output-") as directory:
+                checker, fixture = Path(directory) / "checker.py", Path(directory) / "fixture"
+                checker.write_bytes(contents[0])
+                fixture.write_bytes(payload)
+                code, _ = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+            if fingerprint != check_fingerprint(row["check"]):
+                code = None
+        except (LedgerError, OSError):
+            code = None
+        print(f"output: {'PASS' if code == 0 else 'FAIL'} id={lid} exit={code}")
+        if code != 0:
+            failed = True
+            if code == 1:
+                # The control worked: count the blocked attempt, permit corrected retry.
+                append_event(store, {"v": SCHEMA_VERSION, "kind": "blocked", "at": now_utc(),
+                                     "id": lid}, False)
+    return EXIT_FAIL if failed else EXIT_OK
+
+
+def cmd_gate(args):
+    # Both boundaries load all lessons in scope; keyword filters cannot hide debt.
+    print(f"gate: {args.phase}", flush=True)
+    verification = cmd_verify(argparse.Namespace(
+        store=args.store, scope=args.scope, dry_run=False, timeout=args.timeout,
+        trusted_execution=args.trusted_execution))
+    preflight = cmd_preflight(argparse.Namespace(
+        store=args.store, scope=args.scope, text="", limit=0, allow_unverified=False))
+    output = EXIT_OK
+    if verification == EXIT_OK and preflight == EXIT_OK and args.phase == "delivery":
+        output = verify_output(args)
+    if verification != EXIT_OK or preflight != EXIT_OK or output != EXIT_OK:
+        print(f"gate: {args.phase} BLOCKED")
+        return EXIT_FAIL
+    print(f"gate: {args.phase} PASS")
+    return EXIT_OK
+
+
+def cmd_guard(args):
+    # Do not hold a lock over host work: a host may itself record corrections.
+    store = resolve_store(args.store)
+    if not normalize_text(args.label) or not (args.argv and args.argv != ["--"]):
+        raise LedgerError("guard requires a label and a command")
+    if not (store / ".lock").exists():
+        load_events(store)
+    scopes = [args.scope] + (args.also_scope or [])
+    for scope in scopes:
+        parse_scope(scope)
+    def gate(phase, artifact=None):
+        with ledger_lock(store):
+            return cmd_gate(argparse.Namespace(store=args.store, scope=scopes, phase=phase,
+                            timeout=args.timeout, trusted_execution=args.trusted_execution, artifact=artifact))
+    start = gate("start")
+    if start != EXIT_OK:
+        return start
+    # Hold stdout until delivery passes. Host side effects and stderr cannot be undone.
+    with tempfile.TemporaryDirectory(prefix="lesson-gate-guard-") as directory:
+        staged = Path(directory) / "output"
+        with staged.open("wb") as output:
+            args.output = output
+            code = cmd_run(args)
+        end = gate("delivery", str(staged))
+        if code != EXIT_OK or end != EXIT_OK:
+            print("guard: task stdout withheld", flush=True)
+            return code if code != EXIT_OK else end
+        with staged.open("rb") as output:
+            sys.stdout.flush()
+            shutil.copyfileobj(output, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--store",
+        default=None,
+        help="ledger directory (default: ~/.qoder/lesson-gate)",
+    )
+
+    parser = argparse.ArgumentParser(prog="lesson-gate", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"lesson-gate {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    add = sub.add_parser("add", parents=[common], help="record a lesson or a repeat")
+    add.add_argument("--scope", required=True, help="kind:value, e.g. user:global or repo:owner/name")
+    add.add_argument("--trigger", required=True, choices=TRIGGERS)
+    add.add_argument("--category", required=True, choices=CATEGORIES)
+    add.add_argument("--expected", required=True)
+    add.add_argument("--actual", required=True)
+    add.add_argument("--evidence", default="")
+    add.add_argument("--keywords", default="", help="comma-separated match tokens")
+    add.add_argument("--dry-run", action="store_true")
+    add.set_defaults(func=cmd_add)
+
+    promote = sub.add_parser("promote", parents=[common], help="attach an executable check")
+    promote.add_argument("id")
+    promote.add_argument("--positive", required=True, help="command that must exit 0 on the fixed state")
+    promote.add_argument("--negative", required=True, help="command that must exit non-zero on the bad state")
+    promote.add_argument("--cwd", default=None)
+    promote.add_argument("--target", choices=("fixture", "output"), default="fixture", help="output also checks staged task output at delivery")
+    promote.add_argument("--dry-run", action="store_true")
+    promote.set_defaults(func=cmd_promote)
+
+    verify = sub.add_parser("verify", parents=[common], help="run every check fail-closed")
+    verify.add_argument("--record", action="store_true", help="compatibility flag; verification always records proof")
+    verify.add_argument("--trusted-execution", action="store_true", help="explicitly run trusted checkers without sandbox")
+    verify.add_argument("--dry-run", action="store_true", help="print planned work, run nothing")
+    verify.add_argument("--timeout", type=int, default=120)
+    verify.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
+    verify.set_defaults(func=cmd_verify)
+
+    preflight = sub.add_parser("preflight", parents=[common], help="load applicable rules")
+    preflight.add_argument("--text", default="")
+    preflight.add_argument("--scope", action="append", default=None, help="repeat for multiple scopes; omit for all")
+    preflight.add_argument("--limit", type=int, default=20)
+    preflight.add_argument("--allow-unverified", action="store_true")
+    preflight.set_defaults(func=cmd_preflight)
+
+    stats = sub.add_parser("stats", parents=[common], help="show counts and recurrence")
+    stats.add_argument("--json", dest="as_json", action="store_true")
+    stats.set_defaults(func=cmd_stats)
+
+    export = sub.add_parser("export", parents=[common], help="print verified rules")
+    export.add_argument("--format", choices=("agents",), default="agents")
+    export.add_argument("--include-open", action="store_true")
+    export.set_defaults(func=cmd_export)
+
+    run = sub.add_parser("run", parents=[common], help="execute an explicit host command and record nonzero exit")
+    run.add_argument("--scope", required=True)
+    run.add_argument("--label", required=True, help="nonsecret stable label for the command")
+    run.add_argument("--trigger", choices=("command_failure","ci_failure"), default="command_failure")
+    run.add_argument("argv", nargs=argparse.REMAINDER)
+    run.set_defaults(func=cmd_run)
+
+    recur = sub.add_parser("recur", parents=[common], help="record a recurrence by lesson ID and invalidate proof")
+    recur.add_argument("id")
+    recur.add_argument("--dry-run", action="store_true")
+    recur.set_defaults(func=cmd_recur)
+
+    gate = sub.add_parser("gate", parents=[common], help="fresh verification and strict preflight at a task boundary")
+    gate.add_argument("--phase", required=True, choices=("start", "delivery"))
+    gate.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
+    gate.add_argument("--timeout", type=int, default=120)
+    gate.add_argument("--artifact", help="staged output file for delivery-time output checks")
+    gate.add_argument("--trusted-execution", action="store_true")
+    gate.set_defaults(func=cmd_gate)
+
+    guard = sub.add_parser("guard", parents=[common], help="run a host task only between passing gates")
+    guard.add_argument("--scope", required=True)
+    guard.add_argument("--also-scope", action="append")
+    guard.add_argument("--label", required=True)
+    guard.add_argument("--trigger", choices=("command_failure", "ci_failure"), default="command_failure")
+    guard.add_argument("--timeout", type=int, default=120)
+    guard.add_argument("--trusted-execution", action="store_true")
+    guard.add_argument("argv", nargs=argparse.REMAINDER)
+    guard.set_defaults(func=cmd_guard)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    if sys.version_info < (3, 11):
+        print("error: lesson-gate requires Python 3.11 or newer", file=sys.stderr)
+        return EXIT_ERROR
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if getattr(args, "timeout", 1) <= 0 or getattr(args, "limit", 0) < 0:
+            raise LedgerError("invalid timeout or limit")
+        store = resolve_store(args.store)
+        if args.command not in {"run", "guard"} and not getattr(args, "dry_run", False) and (args.command in {"add", "promote", "verify", "recur", "gate"} or (store / ".lock").exists()):
+            if not (store / ".lock").exists():
+                load_events(store)
+            with ledger_lock(store):
+                return args.func(args)
+        return args.func(args)
+    except LedgerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except (OSError, UnicodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())
