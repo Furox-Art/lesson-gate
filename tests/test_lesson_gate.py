@@ -452,15 +452,15 @@ class HardeningTests(Base):
     def test_sandbox_hides_host_files_and_environment(self):
         lid = self.add()
         positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
-        secret = Path(self.tmp.name) / "secret.txt"
-        secret.write_text("private",encoding="utf-8")
+        host_file = Path(self.tmp.name) / "host-only.txt"
+        host_file.write_text("host fixture",encoding="utf-8")
         (good.parent / "checker.py").write_text(
-            f"import os, pathlib, sys\nassert not pathlib.Path({str(secret)!r}).exists()\n"
-            "assert 'LESSON_TEST_SECRET' not in os.environ\n"
+            f"import os, pathlib, sys\nassert not pathlib.Path({str(host_file)!r}).exists()\n"
+            "assert 'LESSON_TEST_SENTINEL' not in os.environ\n"
             "raise SystemExit(0 if pathlib.Path(sys.argv[1]).read_text().strip() == 'good' else 1)\n",
             encoding="utf-8")
         self.assertEqual(self.cli("promote",lid,"--positive",positive,"--negative",negative).returncode,0)
-        env = dict(os.environ, LESSON_TEST_SECRET="secret")
+        env = dict(os.environ, LESSON_TEST_SENTINEL="present")
         r = self.cli("verify",env=env)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
 
