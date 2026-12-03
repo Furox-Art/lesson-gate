@@ -166,6 +166,8 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command 
 ## Repository layout
 
 ```
+npm/                       npm wrapper: lesson-gate launcher running the bundled lesson_gate.py
+python/                    PyPI distribution source (setuptools, src layout)
 skill/
   SKILL.md                 agent instructions
   scripts/lesson_gate.py   CLI, Python 3.11+, stdlib only
@@ -180,6 +182,36 @@ Run the tests:
 ```sh
 python -m unittest discover -s tests -v
 ```
+
+## Releasing
+
+Both registries are published manually; `.github/workflows/` contains only
+`ci.yml`, and there is no release script. Follow these steps in lockstep so the
+npm wrapper and the PyPI package stay on the same version:
+
+1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
+   value, and keep the version strings in `python/README.md` and `npm/README.md`
+   current.
+2. Run the test suite (`python -m unittest discover -s tests -v`) and commit.
+3. With `build` and `twine` installed, build and upload the Python distribution
+   from `python/`:
+
+   ```sh
+   cd python
+   python -m build
+   python -m twine upload dist/*
+   ```
+
+4. Publish the npm wrapper from `npm/`:
+
+   ```sh
+   cd npm
+   npm publish
+   ```
+
+Other than `ci.yml` there is no release automation, tags step, or publish
+workflow in this repository; verify a version on each registry after uploading
+rather than assuming it.
 
 ## Verification and trust boundaries
 
