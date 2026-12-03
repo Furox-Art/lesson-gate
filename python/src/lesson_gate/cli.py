@@ -205,8 +205,10 @@ def load_events(store: Path) -> list[dict]:
         return []
     events: list[dict] = []
     seen, checks = set(), set()
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, "r", encoding="utf-8", newline="") as handle:
         for number, raw in enumerate(handle, 1):
+            if not raw.endswith("\n"):
+                raise LedgerError(f"corrupt ledger at line {number}: missing LF terminator")
             raw = raw.strip()
             if not raw:
                 continue

@@ -160,8 +160,8 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command 
 - Lesson ids are SHA-256 over scope, category, and normalized expected/actual. Key order and extra whitespace do not change them.
 - The ledger is append-only JSONL with sorted keys and LF endings. Local writers use an exclusive lock.
 - `export` omits timestamps and is byte-identical across runs and `PYTHONHASHSEED` values.
-- A corrupt or unreadable ledger exits 2 and writes nothing.
-- Ledger commands add, promote and verify support `--dry-run` and writes zero bytes.
+- A corrupt or unreadable ledger exits 2 and writes nothing, including when its final record lacks an LF terminator; it is never silently repaired by an append.
+- Ledger commands add, promote and verify support `--dry-run`, which writes zero bytes.
 
 ## Repository layout
 

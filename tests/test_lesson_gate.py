@@ -335,6 +335,56 @@ class VerifyTests(Base):
         self.assertEqual(self.ledger(), before)
 
 
+class LedgerTerminationTests(Base):
+    def test_unterminated_record_is_rejected_without_writes_by_all_launchers(self):
+        self.add()
+        original = self.ledger()
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node is required to exercise the npm launcher")
+        env = dict(os.environ, LESSON_GATE_PYTHON=sys.executable,
+                   PYTHONPATH=str(ROOT / "python" / "src"))
+        launchers = (
+            [sys.executable, str(CLI)],
+            [sys.executable, "-m", "lesson_gate"],
+            [node, str(ROOT / "npm" / "bin" / "lesson-gate.js")],
+        )
+        add = ["add", "--scope", "user:global", "--trigger", "correction",
+               "--category", "unverified_claim", "--expected",
+               "versions checked against PyPI before writing", "--actual"]
+        operations = (
+            ["stats", "--json"],
+            [*add, "body used 1.14.2 while PyPI had 1.14.3"],
+            [*add, "another failure"],
+            [*add, "another failure", "--dry-run"],
+        )
+        for launcher in launchers:
+            for ending in (b"", b"\r"):
+                for operation in operations:
+                    with self.subTest(launcher=launcher, ending=ending, operation=operation):
+                        before = original[:-1] + ending
+                        (self.store / "events.jsonl").write_bytes(before)
+                        result = subprocess.run(
+                            [*launcher, operation[0], "--store", str(self.store),
+                             *operation[1:]],
+                            capture_output=True, text=True, encoding="utf-8", env=env,
+                        )
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("corrupt ledger", result.stderr)
+                        self.assertEqual(self.ledger(), before)
+
+    def test_empty_and_terminated_ledgers_remain_appendable(self):
+        self.add()
+        original = self.ledger()
+        for contents, expected_count in ((b"", 0), (original, 1),
+                                         (original.replace(b"\n", b"\r\n"), 1)):
+            with self.subTest(contents=contents):
+                (self.store / "events.jsonl").write_bytes(contents)
+                self.assertEqual(len(lg.load_events(self.store)), expected_count)
+                self.add(actual="new failure")
+                self.assertEqual(len(lg.load_events(self.store)), expected_count + 1)
+                self.assertTrue(self.ledger().endswith(b"\n"))
+
+
 class StatsTests(Base):
     def test_stats_json_shape(self):
         self.add()
