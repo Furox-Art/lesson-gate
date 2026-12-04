@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "skill" / "scripts" / "lesson_gate.py"
@@ -15,7 +16,8 @@ sys.path.insert(0, str(CLI.parent))
 import lesson_gate as lg
 
 
-def run_cli(*args, env=None, cwd=None):
+def run_cli(*args: object, env: dict[str, str] | None = None,
+            cwd: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CLI), *map(str, args)],
         check=False,
@@ -27,7 +29,7 @@ def run_cli(*args, env=None, cwd=None):
     )
 
 
-def sandbox_available():
+def sandbox_available() -> bool:
     if sys.platform != "linux" or not shutil.which("bwrap"):
         return False
     return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"],
@@ -38,17 +40,17 @@ SANDBOX_AVAILABLE = sandbox_available()
 
 
 class Base(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = Path(self.tmp.name) / "store"
 
-    def cli(self, *args, **kwargs):
+    def cli(self, *args: object, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if args[0] in {"verify", "gate"} and not SANDBOX_AVAILABLE:
             args = (*args, "--trusted-execution")
         return run_cli(args[0], "--store", str(self.store), *args[1:], **kwargs)
 
-    def add(self, **overrides):
+    def add(self, **overrides: str) -> str:
         data = {
             "scope": "user:global",
             "trigger": "correction",
@@ -77,9 +79,11 @@ class Base(unittest.TestCase):
             data["keywords"],
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return re.search(r"id=([0-9a-f]{64})", result.stdout).group(1)
+        match = re.search(r"id=([0-9a-f]{64})", result.stdout)
+        assert match is not None
+        return match.group(1)
 
-    def make_checker(self, root: Path):
+    def make_checker(self, root: Path) -> tuple[str, str, Path]:
         root.mkdir(parents=True, exist_ok=True)
         checker = root / "checker.py"
         checker.write_text(
@@ -101,7 +105,7 @@ class Base(unittest.TestCase):
 
         return command(good), command(bad), good
 
-    def promote(self, lesson_id: str, root: Path | None = None):
+    def promote(self, lesson_id: str, root: Path | None = None) -> tuple[str, str, Path]:
         positive, negative, good = self.make_checker(root or Path(self.tmp.name) / "check")
         result = self.cli("promote", lesson_id, "--positive", positive, "--negative", negative)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -112,24 +116,24 @@ class Base(unittest.TestCase):
 
 
 class IdTests(unittest.TestCase):
-    def test_whitespace_does_not_change_id(self):
+    def test_whitespace_does_not_change_id(self) -> None:
         first = lg.compute_id("user", "global", "unverified_claim", "  check   versions ", "used 1.2")
         second = lg.compute_id("user", "global", "unverified_claim", "check versions", "used 1.2")
         self.assertEqual(first, second)
 
-    def test_unicode_is_stable(self):
+    def test_unicode_is_stable(self) -> None:
         first = lg.compute_id("user", "global", "other", "Sürüm  kontrolü", "yapılmadı")
         second = lg.compute_id("user", "global", "other", "Sürüm kontrolü", "yapılmadı")
         self.assertEqual(first, second)
 
-    def test_scope_changes_id(self):
+    def test_scope_changes_id(self) -> None:
         first = lg.compute_id("user", "global", "other", "same", "same")
         second = lg.compute_id("repo", "a/b", "other", "same", "same")
         self.assertNotEqual(first, second)
 
 
 class AddTests(Base):
-    def test_add_is_deterministic_and_lf(self):
+    def test_add_is_deterministic_and_lf(self) -> None:
         lesson_id = self.add()
         data = self.ledger()
         self.assertNotIn(b"\r\n", data)
@@ -138,7 +142,7 @@ class AddTests(Base):
         self.assertEqual(event["id"], lesson_id)
         self.assertEqual(data.decode("utf-8").splitlines()[0], lg.canonical(event))
 
-    def test_duplicate_records_repeat(self):
+    def test_duplicate_records_repeat(self) -> None:
         self.add()
         result = self.cli(
             "add",
@@ -159,7 +163,7 @@ class AddTests(Base):
         self.assertEqual(payload["lessons"], 1)
         self.assertEqual(payload["repeat_events"], 1)
 
-    def test_invalid_scope_exits_2(self):
+    def test_invalid_scope_exits_2(self) -> None:
         result = self.cli(
             "add",
             "--scope",
@@ -176,7 +180,7 @@ class AddTests(Base):
         self.assertEqual(result.returncode, 2)
         self.assertIn("error:", result.stderr)
 
-    def test_empty_expected_exits_2(self):
+    def test_empty_expected_exits_2(self) -> None:
         result = self.cli(
             "add",
             "--scope",
@@ -192,7 +196,7 @@ class AddTests(Base):
         )
         self.assertEqual(result.returncode, 2)
 
-    def test_dry_run_writes_nothing(self):
+    def test_dry_run_writes_nothing(self) -> None:
         result = self.cli(
             "add",
             "--scope",
@@ -213,27 +217,27 @@ class AddTests(Base):
 
 
 class PreflightTests(Base):
-    def test_empty_ledger_exits_0(self):
+    def test_empty_ledger_exits_0(self) -> None:
         result = self.cli("preflight")
         self.assertEqual(result.returncode, 0)
         self.assertNotIn("[OPEN]", result.stdout)
 
-    def test_open_lesson_exits_1(self):
+    def test_open_lesson_exits_1(self) -> None:
         self.add()
         result = self.cli("preflight")
         self.assertEqual(result.returncode, 1)
         self.assertIn("[OPEN]", result.stdout)
 
-    def test_allow_unverified_exits_0(self):
+    def test_allow_unverified_exits_0(self) -> None:
         self.add()
         self.assertEqual(self.cli("preflight", "--allow-unverified").returncode, 0)
 
-    def test_keyword_filter(self):
+    def test_keyword_filter(self) -> None:
         lesson_id = self.add()
         self.assertNotIn(lesson_id[:12], self.cli("preflight", "--text", "unrelated task").stdout)
         self.assertIn(lesson_id[:12], self.cli("preflight", "--text", "check pypi version").stdout)
 
-    def test_scope_filter(self):
+    def test_scope_filter(self) -> None:
         user_id = self.add()
         project_id = self.add(scope="project:alpha", expected="project only rule")
         output = self.cli("preflight", "--scope", "project:beta").stdout
@@ -241,7 +245,7 @@ class PreflightTests(Base):
         self.assertNotIn(project_id[:12], output)
         self.assertIn(project_id[:12], self.cli("preflight", "--scope", "project:alpha").stdout)
 
-    def test_limit_zero_lists_all(self):
+    def test_limit_zero_lists_all(self) -> None:
         for index in range(3):
             self.add(expected=f"rule {index}")
         limited = self.cli("preflight", "--limit", "1")
@@ -251,21 +255,21 @@ class PreflightTests(Base):
 
 
 class VerifyTests(Base):
-    def test_promote_unknown_id_exits_2(self):
+    def test_promote_unknown_id_exits_2(self) -> None:
         result = self.cli("promote", "a" * 64, "--positive", "x", "--negative", "y")
         self.assertEqual(result.returncode, 2)
 
-    def test_promote_requires_negative(self):
+    def test_promote_requires_negative(self) -> None:
         lesson_id = self.add()
         result = self.cli("promote", lesson_id, "--positive", "x")
         self.assertEqual(result.returncode, 2)
 
-    def test_verify_without_checks_exits_0(self):
+    def test_verify_without_checks_exits_0(self) -> None:
         result = self.cli("verify")
         self.assertEqual(result.returncode, 0)
         self.assertIn("no checks", result.stdout)
 
-    def test_verify_pass_records_and_export(self):
+    def test_verify_pass_records_and_export(self) -> None:
         lesson_id = self.add()
         self.promote(lesson_id)
         self.assertEqual(self.cli("preflight").returncode, 1)
@@ -279,7 +283,7 @@ class VerifyTests(Base):
         self.assertIn("check+:", exported.stdout)
         self.assertNotIn(" at=", exported.stdout)
 
-    def test_negative_that_passes_fails_verify(self):
+    def test_negative_that_passes_fails_verify(self) -> None:
         lesson_id = self.add()
         positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
         # A different bad fixture which the same checker incorrectly accepts.
@@ -290,7 +294,7 @@ class VerifyTests(Base):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL", result.stdout)
 
-    def test_failed_verify_demotes(self):
+    def test_failed_verify_demotes(self) -> None:
         lesson_id = self.add()
         _, _, good = self.promote(lesson_id)
         self.assertEqual(self.cli("verify", "--record").returncode, 0)
@@ -299,7 +303,7 @@ class VerifyTests(Base):
         self.assertEqual(self.cli("verify", "--record").returncode, 1)
         self.assertEqual(self.cli("preflight").returncode, 1)
 
-    def test_dry_run_verify_writes_nothing(self):
+    def test_dry_run_verify_writes_nothing(self) -> None:
         lesson_id = self.add()
         self.promote(lesson_id)
         before = self.ledger()
@@ -308,13 +312,13 @@ class VerifyTests(Base):
         self.assertIn("no commands executed", result.stdout)
         self.assertEqual(self.ledger(), before)
 
-    def test_paths_with_spaces(self):
+    def test_paths_with_spaces(self) -> None:
         lesson_id = self.add()
         self.promote(lesson_id, Path(self.tmp.name) / "with space")
         result = self.cli("verify", "--record")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_corrupt_ledger_exits_2_and_does_not_write(self):
+    def test_corrupt_ledger_exits_2_and_does_not_write(self) -> None:
         self.store.mkdir(parents=True)
         (self.store / "events.jsonl").write_text("not json\n", encoding="utf-8")
         before = self.ledger()
@@ -337,7 +341,7 @@ class VerifyTests(Base):
 
 
 class LedgerTerminationTests(Base):
-    def test_unterminated_record_is_rejected_without_writes_by_all_launchers(self):
+    def test_unterminated_record_is_rejected_without_writes_by_all_launchers(self) -> None:
         self.add()
         original = self.ledger()
         node = shutil.which("node")
@@ -373,7 +377,7 @@ class LedgerTerminationTests(Base):
                         self.assertIn("corrupt ledger", result.stderr)
                         self.assertEqual(self.ledger(), before)
 
-    def test_empty_and_terminated_ledgers_remain_appendable(self):
+    def test_empty_and_terminated_ledgers_remain_appendable(self) -> None:
         self.add()
         original = self.ledger()
         for contents, expected_count in ((b"", 0), (original, 1),
@@ -387,7 +391,7 @@ class LedgerTerminationTests(Base):
 
 
 class StatsTests(Base):
-    def test_stats_json_shape(self):
+    def test_stats_json_shape(self) -> None:
         self.add()
         self.add(expected="second rule", actual="second actual")
         payload = json.loads(self.cli("stats", "--json").stdout)
@@ -397,7 +401,7 @@ class StatsTests(Base):
 
 
 class DeterminismTests(Base):
-    def test_export_is_byte_identical_across_hashseed(self):
+    def test_export_is_byte_identical_across_hashseed(self) -> None:
         lesson_id = self.add()
         self.promote(lesson_id)
         self.assertEqual(self.cli("verify", "--record").returncode, 0)
@@ -413,18 +417,18 @@ class DeterminismTests(Base):
 
 
 class HardeningTests(Base):
-    def test_unrelated_commands_rejected(self):
+    def test_unrelated_commands_rejected(self) -> None:
         lid = self.add()
         positive = f'{shlex.quote(sys.executable)} -c "raise SystemExit(0)"'
         negative = f'{shlex.quote(sys.executable)} -c "raise SystemExit(1)"'
         self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", negative).returncode, 2)
 
-    def test_identical_fixture_rejected(self):
+    def test_identical_fixture_rejected(self) -> None:
         lid = self.add()
         positive, _, _ = self.make_checker(Path(self.tmp.name) / "check")
         self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", positive).returncode, 2)
 
-    def test_negative_crash_not_proof(self):
+    def test_negative_crash_not_proof(self) -> None:
         lid = self.add()
         positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
         (good.parent / "checker.py").write_text(
@@ -433,7 +437,7 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("promote", lid, "--positive", positive, "--negative", negative).returncode, 0)
         self.assertEqual(self.cli("verify").returncode, 1)
 
-    def test_invalid_proof_fails_closed(self):
+    def test_invalid_proof_fails_closed(self) -> None:
         lid = self.add()
         self.promote(lid)
         with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
@@ -444,13 +448,13 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("verify").returncode, 2)
         self.assertEqual(self.ledger(), before)
 
-    def test_unknown_event_fails_closed(self):
+    def test_unknown_event_fails_closed(self) -> None:
         lid = self.add()
         with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"kind":"unknown","id":lid})+"\n")
         self.assertEqual(self.cli("stats").returncode, 2)
 
-    def test_regression_without_record(self):
+    def test_regression_without_record(self) -> None:
         lid = self.add()
         _, _, good = self.promote(lid)
         self.assertEqual(self.cli("verify").returncode, 0)
@@ -460,7 +464,7 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("preflight").returncode, 1)
         self.assertIn("No lessons exported", self.cli("export").stdout)
 
-    def test_legacy_proof_requires_reverification(self):
+    def test_legacy_proof_requires_reverification(self) -> None:
         lid = self.add()
         self.promote(lid)
         with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
@@ -469,7 +473,7 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("preflight").returncode, 1)
         self.assertEqual(self.cli("verify").returncode, 0)
 
-    def test_phrase_and_multiple_scopes(self):
+    def test_phrase_and_multiple_scopes(self) -> None:
         a = self.add(scope="project:alpha", expected="a", keywords="release notes")
         b = self.add(scope="repo:owner/name", expected="b", keywords="release notes")
         output = self.cli("preflight","--scope","project:alpha","--scope","repo:owner/name",
@@ -478,7 +482,7 @@ class HardeningTests(Base):
         self.assertIn(b[:12], output)
         self.assertNotIn(a[:12], self.cli("preflight","--text","release only").stdout)
 
-    def test_concurrent_add(self):
+    def test_concurrent_add(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
         args = ("add","--scope","user:global","--trigger","correction","--category","other",
                 "--expected","same","--actual","same")
@@ -489,7 +493,7 @@ class HardeningTests(Base):
         self.assertEqual(stats["lessons"],1)
         self.assertEqual(stats["repeat_events"],15)
 
-    def test_run_captures_nonzero_without_arguments(self):
+    def test_run_captures_nonzero_without_arguments(self) -> None:
         r = self.cli("run","--scope","project:alpha","--label","build","--",
                      sys.executable,"-c","raise SystemExit(7) # SECRET-ARGUMENT")
         self.assertEqual(r.returncode,7)
@@ -500,7 +504,7 @@ class HardeningTests(Base):
         self.assertEqual(json.loads(self.cli("stats","--json").stdout)["lessons"],1)
 
     @unittest.skipUnless(SANDBOX_AVAILABLE, "Linux bubblewrap sandbox unavailable")
-    def test_sandbox_hides_host_files_and_environment(self):
+    def test_sandbox_hides_host_files_and_environment(self) -> None:
         lid = self.add()
         positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
         host_file = Path(self.tmp.name) / "host-only.txt"
@@ -515,14 +519,16 @@ class HardeningTests(Base):
         r = self.cli("verify",env=env)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
 
-    def test_missing_sandbox_never_falls_back(self):
+    def test_missing_sandbox_never_falls_back(self) -> None:
         from unittest.mock import patch
-        with patch.object(lg.shutil, "which", return_value=None):
+        # lg.shutil is the very module object imported here, so patching it
+        # directly is the same patch the CLI resolves through its own globals.
+        with patch.object(shutil, "which", return_value=None):
             code, reason = lg.run_checker([Path("checker.py"), Path("fixture")], 1, 1, False)
         self.assertIsNone(code)
         self.assertIn("sandbox unavailable", reason)
 
-    def test_wrong_proof_hash_is_stale(self):
+    def test_wrong_proof_hash_is_stale(self) -> None:
         lid = self.add()
         self.promote(lid)
         with (self.store / "events.jsonl").open("a", encoding="utf-8") as f:
@@ -531,7 +537,7 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("preflight").returncode, 1)
         self.assertIn("No lessons exported", self.cli("export").stdout)
 
-    def test_negative_exit_two_not_proof(self):
+    def test_negative_exit_two_not_proof(self) -> None:
         lid = self.add()
         pos, neg, good = self.make_checker(Path(self.tmp.name) / "check")
         (good.parent / "checker.py").write_text(
@@ -540,7 +546,7 @@ class HardeningTests(Base):
         self.assertEqual(self.cli("promote", lid, "--positive", pos, "--negative", neg).returncode, 0)
         self.assertEqual(self.cli("verify").returncode, 1)
 
-    def test_no_sandbox_fails_closed(self):
+    def test_no_sandbox_fails_closed(self) -> None:
         lid = self.add()
         self.promote(lid)
         # An empty PATH makes shutil.which("bwrap") fail inside the CLI, so this
@@ -552,13 +558,14 @@ class HardeningTests(Base):
 
 
 class LearningLoopTests(Base):
-    def guard(self, *command, scope="project:alpha", extra=()):
+    def guard(self, *command: object, scope: str = "project:alpha",
+              extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         args = ["guard", "--scope", scope, "--label", "task", *extra]
         if not SANDBOX_AVAILABLE:
             args.append("--trusted-execution")
         return self.cli(*args, "--", *command)
 
-    def test_recurrence_reopens_and_requires_changed_control(self):
+    def test_recurrence_reopens_and_requires_changed_control(self) -> None:
         lid = self.add()
         pos, neg, good = self.promote(lid)
         self.assertEqual(self.cli("verify").returncode, 0)
@@ -574,7 +581,7 @@ class LearningLoopTests(Base):
         self.assertEqual(self.cli("verify").returncode,0)
         self.assertEqual(self.cli("preflight").returncode,0)
 
-    def test_identical_add_invalidates_verified_lesson(self):
+    def test_identical_add_invalidates_verified_lesson(self) -> None:
         lid=self.add()
         self.promote(lid)
         self.assertEqual(self.cli("verify").returncode,0)
@@ -582,28 +589,28 @@ class LearningLoopTests(Base):
         self.assertEqual(self.cli("gate","--phase","delivery").returncode,1)
         self.assertIn("No lessons exported",self.cli("export").stdout)
 
-    def test_gate_checks_all_scope_debt_without_keyword_filter(self):
+    def test_gate_checks_all_scope_debt_without_keyword_filter(self) -> None:
         lid=self.add(scope="project:alpha",keywords="unrelated word")
         self.assertEqual(self.cli("gate","--phase","start","--scope","project:beta").returncode,0)
         result=self.cli("gate","--phase","start","--scope","project:alpha")
         self.assertEqual(result.returncode,1)
         self.assertIn(lid[:12],result.stdout)
 
-    def test_guard_blocks_before_host_execution(self):
+    def test_guard_blocks_before_host_execution(self) -> None:
         self.add(scope="project:alpha")
         marker=Path(self.tmp.name)/"executed"
         result=self.guard(sys.executable,"-c",f"from pathlib import Path; Path({str(marker)!r}).touch()")
         self.assertEqual(result.returncode,1)
         self.assertFalse(marker.exists())
 
-    def test_guard_captures_failure_and_withholds_stdout(self):
+    def test_guard_captures_failure_and_withholds_stdout(self) -> None:
         result=self.guard(sys.executable,"-c","print('UNAPPROVED_RESULT'); raise SystemExit(7)")
         self.assertEqual(result.returncode,7)
         self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
         self.assertIn("delivery BLOCKED",result.stdout)
         self.assertEqual(json.loads(self.cli("stats","--json").stdout)["lessons"],1)
 
-    def test_guard_blocks_delivery_after_new_correction(self):
+    def test_guard_blocks_delivery_after_new_correction(self) -> None:
         args=[sys.executable,str(CLI),"add","--store",str(self.store),"--scope","project:alpha",
               "--trigger","correction","--category","other","--expected","good","--actual","bad"]
         code=f"import subprocess; subprocess.run({args!r},check=True); print('UNAPPROVED_RESULT')"
@@ -612,7 +619,7 @@ class LearningLoopTests(Base):
         self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
         self.assertIn("delivery BLOCKED",result.stdout)
 
-    def test_guard_releases_stdout_only_on_success(self):
+    def test_guard_releases_stdout_only_on_success(self) -> None:
         lid=self.add(scope="project:alpha")
         self.promote(lid)
         result=self.guard(sys.executable,"-c","print('APPROVED_RESULT')")
@@ -621,7 +628,7 @@ class LearningLoopTests(Base):
         self.assertIn("delivery PASS",result.stdout)
         self.assertGreater(result.stdout.index("APPROVED_RESULT"),result.stdout.index("delivery PASS"))
 
-    def test_guard_additional_scope_is_enforced(self):
+    def test_guard_additional_scope_is_enforced(self) -> None:
         self.add(scope="repo:owner/name")
         result=self.guard(sys.executable,"-c","print('UNAPPROVED_RESULT')",
                           extra=("--also-scope","repo:owner/name"))
@@ -629,14 +636,14 @@ class LearningLoopTests(Base):
         self.assertNotIn("UNAPPROVED_RESULT",result.stdout)
 
 
-    def output_control(self):
+    def output_control(self) -> str:
         lid = self.add(scope="project:alpha", expected="task output must be good")
         positive, negative, _ = self.make_checker(Path(self.tmp.name) / "output-check")
         result = self.cli("promote", lid, "--positive", positive, "--negative", negative, "--target", "output")
         self.assertEqual(result.returncode, 0, result.stderr)
         return lid
 
-    def test_live_output_is_blocked_and_corrected_retry_passes(self):
+    def test_live_output_is_blocked_and_corrected_retry_passes(self) -> None:
         lid = self.output_control()
         result = self.guard(sys.executable, "-c", "print('bad')")
         self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
@@ -649,7 +656,7 @@ class LearningLoopTests(Base):
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertTrue(result.stdout.endswith("good\n"))
 
-    def test_delivery_requires_actual_output_when_control_registered(self):
+    def test_delivery_requires_actual_output_when_control_registered(self) -> None:
         self.output_control()
         self.assertEqual(self.cli("gate", "--phase", "start").returncode, 0)
         self.assertEqual(self.cli("gate", "--phase", "delivery").returncode, 1)
@@ -657,7 +664,7 @@ class LearningLoopTests(Base):
         output.write_text("good", encoding="utf-8")
         self.assertEqual(self.cli("gate", "--phase", "delivery", "--artifact", str(output)).returncode, 0)
 
-    def test_unrunnable_output_checker_never_releases_output(self):
+    def test_unrunnable_output_checker_never_releases_output(self) -> None:
         lid = self.add(scope="project:alpha")
         positive, negative, good = self.make_checker(Path(self.tmp.name)/"output-check")
         (good.parent/"checker.py").write_text(

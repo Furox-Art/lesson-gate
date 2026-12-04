@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 NOTICE = "Lesson-Gate withheld the answer. An applicable lesson failed verification or the learning store is unavailable. Review the lesson and retry."
 MAX = 1024 * 1024
@@ -22,7 +23,7 @@ MAX = 1024 * 1024
 PLUGIN_FAILURES = (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError)
 
 
-def settings():
+def settings() -> tuple[Path, Path, list[str], str]:
     root = Path(os.environ["LESSON_GATE_ROOT"]).expanduser().resolve()
     scripts = root / "skill/scripts"
     if not (scripts / "lesson_gate.py").is_file() or not (scripts / "lesson_agent.py").is_file():
@@ -37,7 +38,7 @@ def settings():
     return scripts, store, scopes, python
 
 
-def invoke(agent, args):
+def invoke(agent: bool, args: list[str]) -> tuple[int, str]:
     scripts, store, _, python = settings()
     if agent:
         cmd = [python, str(scripts / "lesson_agent.py"), "--store", str(store), "--timeout", "5", *args]
@@ -53,12 +54,12 @@ def invoke(agent, args):
     return result.returncode, raw.decode("utf-8")
 
 
-def scope_args():
+def scope_args() -> list[str]:
     _, _, scopes, _ = settings()
     return [item for scope in scopes for item in ("--scope", scope)]
 
 
-def pre_llm_call(**kwargs):
+def pre_llm_call(**kwargs: Any) -> dict[str, str]:
     try:
         code, raw = invoke(True, ["recall", *scope_args()])
         if code:
@@ -79,7 +80,7 @@ def pre_llm_call(**kwargs):
         return {"action": "block", "message": NOTICE}
 
 
-def post_tool_call(**kwargs):
+def post_tool_call(**kwargs: Any) -> None:
     # Only explicit observer errors; do not infer errors from arbitrary result text.
     if kwargs.get("status") != "error":
         return
@@ -97,7 +98,7 @@ def post_tool_call(**kwargs):
         return
 
 
-def transform_llm_output(response_text, **kwargs):
+def transform_llm_output(response_text: Any, **kwargs: Any) -> str | None:
     try:
         if not isinstance(response_text, str) or len(response_text.encode("utf-8")) > MAX:
             return NOTICE
@@ -111,7 +112,7 @@ def transform_llm_output(response_text, **kwargs):
         return NOTICE
 
 
-def register(ctx):
+def register(ctx: Any) -> None:
     # Never fall back to a streaming transform if hold_stream is unsupported.
     ctx.register_hook("transform_llm_output", transform_llm_output, hold_stream=True)
     ctx.register_hook("pre_llm_call", pre_llm_call)

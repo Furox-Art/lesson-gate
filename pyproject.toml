@@ -15,6 +15,10 @@ target-version = "py311"
 
 [tool.mypy]
 python_version = "3.11"
+# Same strictness as the sibling Furox-Art repository:
+# scientific-computing-system-2.0/pyproject.toml sets `strict = true` and
+# nothing here may be weaker than that.
+strict = true
 files = [
   "integrations",
   "npm/bin",
@@ -25,7 +29,13 @@ files = [
 # `lesson_gate` is imported by name from the test suite and from
 # skill/scripts/lesson_agent.py, and `test_lesson_gate` is imported by the
 # other two test modules, so both roots have to be importable for the checker.
-mypy_path = ["python/src", "tests", "."]
+#
+# `skill/scripts` is the base, not `python/src`: at runtime both importers put
+# `skill/scripts` on sys.path first, so `import lesson_gate` loads the standalone
+# CLI copy that sits next to them, never the installed package. The base order
+# below makes the checker resolve that same module, which is also what keeps the
+# three CLI copies on distinct module names (see explicit_package_bases).
+mypy_path = ["skill/scripts", "tests", "."]
 # The tree holds three standalone copies of the CLI (npm/bin, skill/scripts and
 # python/src/lesson_gate/cli.py). Without explicit package bases mypy derives the
 # module name `lesson_gate` for all three and refuses to run with

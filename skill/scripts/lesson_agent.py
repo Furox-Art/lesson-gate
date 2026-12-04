@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 import lesson_gate as lg
 
@@ -55,7 +56,7 @@ raise SystemExit(0 if ok else 1)
 '''
 
 
-def rule_files(kind, value):
+def rule_files(kind: str | None, value: str | None) -> list[str]:
     if kind not in RULE_TYPES or not isinstance(value, str) or not value or len(value) > 4096:
         raise lg.LedgerError("rule requires a supported kind and nonempty value (max 4096 characters)")
     if kind in ("min-chars", "max-chars"):
@@ -73,7 +74,7 @@ def rule_files(kind, value):
     return [CHECKER % repr({"kind": kind, "value": value}), good, bad]
 
 
-def atomic_write(path, data):
+def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
@@ -90,19 +91,19 @@ def atomic_write(path, data):
         temp.unlink(missing_ok=True)
 
 
-def lesson_id(args):
+def lesson_id(args: argparse.Namespace) -> str:
     kind, value = lg.parse_scope(args.scope)
     return lg.compute_id(kind, value, args.category, args.expected, args.actual)
 
 
-def gate(args, phase, artifact=None):
+def gate(args: argparse.Namespace, phase: str, artifact: str | None = None) -> int:
     with contextlib.redirect_stdout(sys.stderr):
         return lg.cmd_gate(argparse.Namespace(
             store=str(args.store), scope=args.scope, phase=phase,
             timeout=args.timeout, trusted_execution=False, artifact=artifact))
 
 
-def learn(args):
+def learn(args: argparse.Namespace) -> dict[str, Any]:
     store = args.store
     lid = lesson_id(args)
     if (args.rule is None) != (args.value is None):
@@ -120,7 +121,7 @@ def learn(args):
         return install_control(args, lid, files, existing.get(lid))
 
 
-def install_control(args, lid, files, previous):
+def install_control(args: argparse.Namespace, lid: str, files: list[str], previous: dict[str, Any] | None) -> dict[str, Any]:
     store = args.store
     revision = hashlib.sha256(lg.canonical(files).encode()).hexdigest()
     root = store / "controls" / lid / revision
@@ -140,7 +141,7 @@ def install_control(args, lid, files, previous):
     return {"id": lid, "status": row["status"], "review_required": row["needs_review"]}
 
 
-def revise(args):
+def revise(args: argparse.Namespace) -> dict[str, Any]:
     files = rule_files(args.rule, args.value)
     with lg.ledger_lock(args.store), contextlib.redirect_stdout(sys.stderr):
         rows = lg.fold(lg.load_events(args.store))
@@ -152,14 +153,14 @@ def revise(args):
         return install_control(args, args.id, files, row)
 
 
-def normalized_tokens(text):
+def normalized_tokens(text: str) -> set[str]:
     return set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
 
 
-def memory(store, scopes, query=""):
+def memory(store: Path, scopes: list[str] | None, query: str = "") -> list[dict[str, Any]]:
     rows = lg.scoped_rows(lg.fold(lg.load_events(store)), scopes)
     q = normalized_tokens(query)
-    result = []
+    result: list[dict[str, Any]] = []
     for lid, row in sorted(rows.items()):
         lesson = row["lesson"]
         terms = normalized_tokens(lesson["expected"] + " " + " ".join(lesson["keywords"]))
@@ -171,12 +172,12 @@ def memory(store, scopes, query=""):
     return sorted(result, key=lambda item: (-item["match"], item["id"]))
 
 
-def suggest(args):
+def suggest(args: argparse.Namespace) -> list[dict[str, Any]]:
     rows = lg.scoped_rows(lg.fold(lg.load_events(args.store)), args.scope)
-    def similarity(a, b):
-        a, b = normalized_tokens(a), normalized_tokens(b)
-        return len(a & b) / len(a | b) if a and b else 0.0
-    results = []
+    def similarity(a: str, b: str) -> float:
+        left, right = normalized_tokens(a), normalized_tokens(b)
+        return len(left & right) / len(left | right) if left and right else 0.0
+    results: list[dict[str, Any]] = []
     for lid, row in rows.items():
         lesson = row["lesson"]
         if args.category and lesson["category"] != args.category:
@@ -191,12 +192,12 @@ def suggest(args):
     return sorted(results,key=lambda item:(-item["score"],item["id"]))[:10]
 
 
-def ledger_digest(store):
+def ledger_digest(store: Path) -> str:
     path = lg.events_path(store)
     return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
 
 
-def audit(args):
+def audit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     # Test a private byte snapshot and return its digest to the trusted host.
     if not args.artifact.is_file():
         raise lg.LedgerError("candidate artifact must be a file")
@@ -218,7 +219,7 @@ def audit(args):
                           "unverified_ids":[r["id"] for r in rows if r["status"]!="verified"]}
 
 
-def read_candidate(path):
+def read_candidate(path: Path) -> str:
     with path.open("rb") as f:
         raw = f.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
@@ -226,10 +227,11 @@ def read_candidate(path):
     obj = json.loads(raw, object_pairs_hook=lg.unique_object)
     if not isinstance(obj, dict) or set(obj) != {"candidate"} or not isinstance(obj["candidate"], str):
         raise lg.LedgerError("worker must return one JSON object containing candidate string")
-    return obj["candidate"]
+    candidate: str = obj["candidate"]
+    return candidate
 
 
-def record_worker_failure(args, reason, expected_ledger):
+def record_worker_failure(args: argparse.Namespace, reason: str, expected_ledger: str) -> None:
     with lg.ledger_lock(args.store), contextlib.redirect_stdout(sys.stderr):
         if ledger_digest(args.store) != expected_ledger:
             raise lg.LedgerError("ledger changed while worker ran")
@@ -238,7 +240,7 @@ def record_worker_failure(args, reason, expected_ledger):
             actual=reason, evidence="", keywords="", store=str(args.store), dry_run=False))
 
 
-def task(args):
+def task(args: argparse.Namespace) -> int:
     command = args.worker[1:] if args.worker and args.worker[0] == "--" else args.worker
     if not command:
         raise lg.LedgerError("task requires an explicitly configured candidate worker")
@@ -253,7 +255,7 @@ def task(args):
             return 1
         rules = memory(args.store, args.scope, args.task)
         expected_ledger = ledger_digest(args.store)
-    feedback = []
+    feedback: list[dict[str, str]] = []
     for attempt in range(1, args.attempts + 1):
         request = lg.canonical({"task":args.task, "rules":rules, "attempt":attempt,
                                 "feedback":feedback}).encode("utf-8")
@@ -300,7 +302,7 @@ def task(args):
     return 1
 
 
-def check_prefix(store, path, require):
+def check_prefix(store: Path, path: Path, require: bool) -> dict[str, Any]:
     path = path.resolve()
     if path.is_relative_to(store.resolve()):
         raise lg.LedgerError("checkpoint must be outside the ledger directory")
@@ -319,7 +321,7 @@ def check_prefix(store, path, require):
     return {"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()}
 
 
-def checkpoint(args):
+def checkpoint(args: argparse.Namespace) -> dict[str, Any]:
     # The host must keep this outside the worker's write boundary.
     path = args.checkpoint.resolve()
     with lg.ledger_lock(args.store):
@@ -329,7 +331,7 @@ def checkpoint(args):
     return {"integrity":"ok", "bytes":state["bytes"]}
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", default=None)
     parser.add_argument("--timeout", type=int, default=30)
@@ -377,11 +379,11 @@ def main():
         if args.command == "task":
             return task(args)
         if args.command == "audit":
-            code, result = audit(args)
-            print(lg.canonical(result))
+            code, audit_result = audit(args)
+            print(lg.canonical(audit_result))
             return code
         if args.command == "learn":
-            result = learn(args)
+            result: Any = learn(args)
         elif args.command == "revise":
             result = revise(args)
         elif args.command == "suggest":
