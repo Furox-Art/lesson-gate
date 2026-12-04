@@ -1,0 +1,156 @@
+name: Bug report
+description: A reproducible defect in the CLI, the agent adapter, the ledger, or documented behaviour
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A lesson counts as learned only when an executable check proves it, so a
+        good bug report shows the documented behaviour and the real behaviour side
+        by side. Include the exit code: `0`, `1` and `2` mean different things in
+        this tool.
+
+        For a suspected vulnerability, do not file here — use the private
+        advisory route in SECURITY.md.
+
+  - type: textarea
+    id: expected-vs-actual
+    attributes:
+      label: What happened, and what the documentation says should happen
+      description: Quote the exact output or error, and name the README, SKILL.md or reference section that says otherwise.
+      placeholder: |
+        `lesson-gate verify` printed `PASS id=<sha256> positive=0 negative=1`
+        for a check whose fixture bytes changed after promotion. README says a
+        proof referring to changed checker or fixture bytes is stale.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: The smallest set of commands, checker and fixtures that shows it. A throwaway ledger is far more useful than your real one.
+      placeholder: |
+        1. `export LESSON_GATE_HOME=$(mktemp -d)`
+        2. `python skill/scripts/lesson_gate.py add --scope project:demo --trigger self_audit --category other --expected "..." --actual "..."`
+        3. `python skill/scripts/lesson_gate.py promote <id> --positive "python checker.py good.json" --negative "python checker.py bad.json"`
+        4. `python skill/scripts/lesson_gate.py verify`
+        5. observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: commands
+    attributes:
+      label: Exact commands and output
+      description: Include the exit code, not just stdout. `echo $?` is the part that usually matters.
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and install source
+      description: Which version are you running, and was it installed from npm, PyPI, an installed skill copy, or a local checkout?
+      placeholder: "0.6.1 from PyPI"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which entry point
+      multiple: true
+      options:
+        - "lesson-gate (PyPI console script)"
+        - "lesson_gate (PyPI console script)"
+        - "python -m lesson_gate (PyPI)"
+        - "lesson-gate (npm launcher)"
+        - "skill/scripts/lesson_gate.py (repo or installed skill)"
+        - "skill/scripts/lesson_gate.cjs (Node launcher)"
+        - "skill/scripts/lesson_agent.py (persistent agent adapter)"
+        - "integrations/hermes (Hermes plugin adapter)"
+        - "Ledger, schema or proof handling"
+        - "Packaging, install or release"
+        - "Documentation"
+        - "Not sure"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: command
+    attributes:
+      label: Which command is affected
+      multiple: true
+      options:
+        - "add"
+        - "promote"
+        - "verify"
+        - "preflight"
+        - "gate --phase start"
+        - "gate --phase delivery"
+        - "guard"
+        - "run"
+        - "recur"
+        - "stats"
+        - "export"
+        - "Agent adapter (learn, revise, suggest, audit, recall, task, checkpoint)"
+        - "Not command specific"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: verification-mode
+    attributes:
+      label: How did verification run
+      description: Default verification needs Linux and Bubblewrap; it fails closed when the sandbox is unavailable.
+      options:
+        - "Default Bubblewrap sandbox (Linux, bwrap available)"
+        - "--trusted-execution (no sandbox)"
+        - "--dry-run (nothing executed)"
+        - "Sandbox unavailable — check reported as unrunnable"
+        - "Not applicable / no verification involved"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, and Node version if the launcher is involved.
+      placeholder: "Windows 11, CPython 3.12, Node.js 24"
+    validations:
+      required: true
+
+  - type: textarea
+    id: ledger
+    attributes:
+      label: Relevant ledger excerpt
+      description: The events from `events.jsonl` for the affected lesson — lesson, check and proof records. The ledger is plain text, so redact tokens, private URLs and private paths.
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Logs, related issues, or a suspected cause.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the open and closed issues for this already.
+          required: true
+        - label: I read SECURITY.md and this is a defect, not a vulnerability.
+          required: true
+        - label: I removed tokens, credentials, private URLs and private paths from anything I pasted.
+          required: true
+        - label: I can reproduce this on 0.6.1 or on `main`.
+          required: false

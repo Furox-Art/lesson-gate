@@ -1,0 +1,57 @@
+name: Question
+description: How to use, configure, host-integrate or interpret lesson-gate
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For behaviour that contradicts the documentation, use the bug report
+        template instead — a question that turns out to be a defect is faster to
+        act on as a bug. For a suspected vulnerability, use the private advisory
+        route in SECURITY.md.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: What are you trying to do
+      description: Include the command you ran, the scope you used, and what you expected the exit code to be.
+      placeholder: |
+        I want `gate --phase delivery --artifact out.md` to reject an answer that
+        contains a version number I never verified. I promoted with
+        `--target output` but the gate still passes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Relevant commands and ledger excerpt
+      description: The lesson, check and proof records for the lesson involved, plus the exact command line. The ledger is plain text — redact tokens, private URLs and private paths.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and entry point
+      description: Which version, and which entry point — PyPI console script, npm launcher, installed skill copy, or a local checkout?
+      placeholder: "0.6.1 from npm, lesson-gate launcher"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, and whether Bubblewrap is available if verification is involved.
+      placeholder: "Ubuntu 24.04, CPython 3.12, bwrap installed"
+    validations:
+      required: false
+
+  - type: textarea
+    id: read
+    attributes:
+      label: What you have already read
+      description: README.md has the command table, exit codes and determinism contract; skill/SKILL.md has the agent workflow; skill/references/host-integration.md has the host event and delivery contract; skill/references/hooks.md has pre-commit and GitHub Actions snippets.
+      placeholder: "README.md Commands and Exit codes, skill/references/host-integration.md"

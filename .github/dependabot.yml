@@ -1,0 +1,53 @@
+# Version updates are disabled on purpose: every entry below sets
+# open-pull-requests-limit: 0, so Dependabot opens no pull requests.
+version: 2
+updates:
+  # ci.yml and help-wanted-label.yml pin actions/checkout and
+  # actions/setup-python to immutable 40-hex commit SHAs, so a moved tag cannot
+  # silently change what CI executes.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    open-pull-requests-limit: 0
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "ci"
+    groups:
+      routine-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # python/pyproject.toml is the distributable manifest (setuptools, src
+  # layout) and declares no dependencies: the CLI is standard library only.
+  # The repository-root pyproject.toml carries only [tool.ruff] and [tool.mypy]
+  # and is deliberately not a build target, so there is no pip entry for "/".
+  - package-ecosystem: "pip"
+    directory: "/python"
+    open-pull-requests-limit: 0
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "deps"
+
+  # npm/package.json is the published launcher wrapper and declares no
+  # dependencies; the Python implementation it runs is bundled, not installed.
+  - package-ecosystem: "npm"
+    directory: "/npm"
+    open-pull-requests-limit: 0
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "javascript"
+    commit-message:
+      prefix: "deps"

@@ -1,0 +1,82 @@
+name: Feature request
+description: Propose a command, flag, declarative rule, adapter capability, or documentation improvement
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the invariants in CONTRIBUTING.md before proposing. The hardest
+        constraints are that verification fails closed, that the exit-code
+        contract (0 / 1 / 2) stays intact, and that the CLI keeps using the
+        Python standard library only. A proposal that cannot survive those
+        rules will be declined, so it is worth saying which rule your idea
+        respects.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What cannot be done today
+      description: Describe the situation, not the solution. Which verification or enforcement decision can you not currently make?
+      placeholder: |
+        I cannot require that a staged answer stays under a word budget,
+        because `min-chars` and `max-chars` exist but there is no rule that
+        counts words.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: The interface you have in mind — a new command, flag, rule type, ledger event, or adapter capability.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI command or flag (skill/scripts/lesson_gate.py)
+        - New declarative rule type (skill/scripts/lesson_agent.py)
+        - Agent adapter capability (learn, revise, suggest, audit, recall, task, checkpoint)
+        - Gate, guard or host-integration contract
+        - Ledger schema, proof or determinism
+        - Hermes integration (integrations/hermes)
+        - npm launcher or packaging
+        - CI or release process
+        - Documentation accuracy
+        - Performance
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Which invariants this preserves
+      description: Tick what applies. If none apply, say why the property still holds.
+      options:
+        - label: A check that cannot run is still reported as a FAIL, never a skip.
+        - label: Exit codes keep their meaning (0 success, 1 failed or unverified, 2 invalid input or corrupt ledger).
+        - label: Determinism holds — lesson ids, append-only JSONL with sorted keys and LF endings, and byte-identical `export`.
+        - label: No third-party Python dependency is introduced.
+        - label: The three standalone CLI copies (npm/bin, skill/scripts, python/src) stay identical.
+        - label: "`--trusted-execution` stays an explicit opt-out and never becomes an automatic fallback."
+        - label: No secret, command argument or command output is written to the ledger.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Including "a custom checker with `promote`" — that is often the intended answer.
+    validations:
+      required: false
+
+  - type: textarea
+    id: contribution
+    attributes:
+      label: Willing to implement it
+      description: This is maintained by one person with no external contributors yet, so a pull request is worth a great deal here.
+    validations:
+      required: false

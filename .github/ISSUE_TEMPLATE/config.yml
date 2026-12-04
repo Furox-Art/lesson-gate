@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/Furox-Art/lesson-gate/security/advisories/new
+    about: Private reporting route described in SECURITY.md. Do not open a public issue for a suspected vulnerability.
+  - name: Contributing, tests and invariants
+    url: https://github.com/Furox-Art/lesson-gate/blob/main/CONTRIBUTING.md
+    about: Setup, the unittest suite, the pinned ruff and mypy commands, and the invariants a change must preserve.
+  - name: Code of conduct
+    url: https://github.com/Furox-Art/lesson-gate/blob/main/CODE_OF_CONDUCT.md
+    about: Report concerns privately to the maintainer as described in the Code of Conduct, not in a public issue.
