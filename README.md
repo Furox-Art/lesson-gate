@@ -186,7 +186,8 @@ python -m unittest discover -s tests -v
 ## Releasing
 
 Both registries are published manually; `.github/workflows/` contains only
-`ci.yml`, and there is no release script. Follow these steps in lockstep so the
+`ci.yml` and `human-written-label.yml`, and there is no release script. Follow
+these steps in lockstep so the
 npm wrapper and the PyPI package stay on the same version:
 
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
