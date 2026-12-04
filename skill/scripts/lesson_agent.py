@@ -7,13 +7,13 @@ import contextlib
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
 import unicodedata
+from pathlib import Path
 
 import lesson_gate as lg
 
@@ -265,7 +265,7 @@ def task(args):
             try:
                 with response.open("wb") as output:
                     result = subprocess.run(command, input=request, stdout=output, stderr=subprocess.DEVNULL,
-                                            timeout=args.worker_timeout, shell=False)
+                                            timeout=args.worker_timeout, check=False, shell=False)
             except (OSError, subprocess.TimeoutExpired):
                 record_worker_failure(args, "worker failed to start or timed out", expected_ledger)
                 print("worker failed or timed out; no automatic retry", file=sys.stderr)

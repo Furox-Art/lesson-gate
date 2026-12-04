@@ -15,13 +15,13 @@ import os
 import re
 import shlex
 import shutil
-import time
-import tempfile
-from contextlib import contextmanager
 import subprocess
 import sys
+import tempfile
+import time
 from collections import Counter
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -51,7 +51,7 @@ class LedgerError(Exception):
 
 
 def now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def canonical(value: object) -> str:
@@ -106,7 +106,7 @@ def append_event(store: Path, event: dict, dry_run: bool) -> None:
 def ledger_lock(store: Path):
     store.mkdir(parents=True, exist_ok=True)
     with open(store / ".lock", "a+b") as handle:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
             if not handle.tell():
                 handle.write(b"\0")
@@ -204,7 +204,8 @@ def load_events(store: Path) -> list[dict]:
     if not path.exists():
         return []
     events: list[dict] = []
-    seen, checks = set(), set()
+    seen: set[str] = set()
+    checks: set[str] = set()
     with open(path, "r", encoding="utf-8", newline="") as handle:
         for number, raw in enumerate(handle, 1):
             if not raw.endswith("\n"):
@@ -368,7 +369,7 @@ def run_checker(paths, fixture_index, timeout, trusted):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         cwd = None
     try:
-        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout, check=False,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
@@ -630,7 +631,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     selected.sort(key=lambda item: (str(item[1]["lesson"].get("category", "")), item[0]))
     print("## lesson-gate rules")
     if not selected:
-        print("")
+        print()
         print("No lessons exported.")
         return EXIT_OK
     for lesson_id, row in selected:
@@ -660,7 +661,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     with ledger_lock(store):
         fold(load_events(store))
     try:
-        code = subprocess.run(command, shell=False, stdout=getattr(args, "output", None)).returncode
+        code = subprocess.run(command, shell=False, check=False,
+                              stdout=getattr(args, "output", None)).returncode
     except OSError as exc:
         print(f"run: {exc}", file=sys.stderr)
         code = 127
@@ -879,9 +881,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if sys.version_info < (3, 11):
-        print("error: lesson-gate requires Python 3.11 or newer", file=sys.stderr)
-        return EXIT_ERROR
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

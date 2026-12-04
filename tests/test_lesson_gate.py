@@ -12,12 +12,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "skill" / "scripts" / "lesson_gate.py"
 sys.path.insert(0, str(CLI.parent))
-import lesson_gate as lg  # noqa: E402
+import lesson_gate as lg
 
 
 def run_cli(*args, env=None, cwd=None):
     return subprocess.run(
         [sys.executable, str(CLI), *map(str, args)],
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -30,7 +31,7 @@ def sandbox_available():
     if sys.platform != "linux" or not shutil.which("bwrap"):
         return False
     return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"],
-                          capture_output=True).returncode == 0
+                          check=False, capture_output=True).returncode == 0
 
 
 SANDBOX_AVAILABLE = sandbox_available()
@@ -366,7 +367,7 @@ class LedgerTerminationTests(Base):
                         result = subprocess.run(
                             [*launcher, operation[0], "--store", str(self.store),
                              *operation[1:]],
-                            capture_output=True, text=True, encoding="utf-8", env=env,
+                            check=False, capture_output=True, text=True, encoding="utf-8", env=env,
                         )
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertIn("corrupt ledger", result.stderr)

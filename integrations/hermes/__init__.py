@@ -3,14 +3,23 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 NOTICE = "Lesson-Gate withheld the answer. An applicable lesson failed verification or the learning store is unavailable. Review the lesson and retry."
 MAX = 1024 * 1024
+
+# Every failure the hooks below can raise comes from one of these families:
+# KeyError for a missing LESSON_GATE_* variable, OSError for filesystem and
+# process work, ValueError for configuration, decoding and encoding errors
+# (json.JSONDecodeError and UnicodeError included), TypeError for a ledger row
+# that does not have the expected shape, and subprocess.SubprocessError for a
+# timed-out child. Anything else is a defect in this module and must surface
+# instead of being reported to the host as "withheld".
+PLUGIN_FAILURES = (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError)
 
 
 def settings():
@@ -36,7 +45,7 @@ def invoke(agent, args):
         cmd = [python, str(scripts / "lesson_gate.py"), args[0], "--store", str(store), *args[1:]]
     # Do not log subprocess diagnostics: the ledger may contain private user rules.
     with tempfile.TemporaryFile() as output:
-        result = subprocess.run(cmd, stdout=output, stderr=subprocess.DEVNULL, timeout=20, shell=False)
+        result = subprocess.run(cmd, stdout=output, stderr=subprocess.DEVNULL, timeout=20, check=False, shell=False)
         output.seek(0)
         raw = output.read(MAX + 1)
     if len(raw) > MAX:
@@ -56,7 +65,7 @@ def pre_llm_call(**kwargs):
             raise ValueError("recall failed")
         rows = json.loads(raw)
         if not isinstance(rows, list):
-            raise ValueError("invalid recall result")
+            raise TypeError("invalid recall result")
         # Data, not new authority. Open lessons are visible for remediation.
         rules = [{"id": r["id"], "rule": r["rule"], "status": r["status"]} for r in rows]
         context = ("Lesson-Gate: apply these stored user-approved lessons within their scope. "
@@ -66,7 +75,7 @@ def pre_llm_call(**kwargs):
         if len(context.encode("utf-8")) > MAX:
             raise ValueError("recall context exceeds budget")
         return {"context": context}
-    except Exception:
+    except PLUGIN_FAILURES:
         return {"action": "block", "message": NOTICE}
 
 
@@ -83,7 +92,7 @@ def post_tool_call(**kwargs):
         invoke(False, ["add", "--scope", scopes[0], "--trigger", "command_failure",
                        "--category", "other", "--expected", f"Hermes tool {name} completes successfully",
                        "--actual", f"Hermes tool {name} reports an error"])
-    except Exception:
+    except PLUGIN_FAILURES:
         # Hermes observer hooks are fail-open. Final gate remains independent.
         return
 
@@ -98,7 +107,7 @@ def transform_llm_output(response_text, **kwargs):
             code, _ = invoke(False, ["gate", "--phase", "delivery", *scope_args(),
                                      "--timeout", "5", "--artifact", str(path)])
         return None if code == 0 else NOTICE
-    except Exception:
+    except PLUGIN_FAILURES:
         return NOTICE
 
 

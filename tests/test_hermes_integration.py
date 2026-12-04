@@ -2,19 +2,24 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from test_lesson_gate import SANDBOX_AVAILABLE
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("lesson_gate_hermes", ROOT / "integrations/hermes/__init__.py")
+if SPEC is None:
+    raise ImportError("the Hermes plugin adapter has no import spec")
+LOADER = SPEC.loader
+if LOADER is None:
+    raise ImportError("the Hermes plugin adapter has no loader")
 plugin = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(plugin)
+LOADER.exec_module(plugin)
 
 
 class HermesTests(unittest.TestCase):
@@ -31,7 +36,7 @@ class HermesTests(unittest.TestCase):
         r = subprocess.run([sys.executable,str(ROOT/"skill/scripts/lesson_agent.py"),
                             "learn","--scope","project:hermes","--expected","No BAD",
                             "--actual","BAD appeared","--rule","forbid","--value","BAD"],
-                           capture_output=True,text=True)
+                           check=False, capture_output=True,text=True)
         self.assertEqual(r.returncode,0,r.stderr)
 
     def test_registration_holds_stream(self):

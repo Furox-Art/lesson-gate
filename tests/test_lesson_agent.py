@@ -1,9 +1,9 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 from test_lesson_gate import SANDBOX_AVAILABLE
 
@@ -19,7 +19,7 @@ class AgentTests(unittest.TestCase):
 
     def call(self, *args, **kwargs):
         return subprocess.run([sys.executable, str(AGENT), "--store", str(self.store),
-                               *map(str,args)], text=True, capture_output=True, **kwargs)
+                               *map(str,args)], check=False, text=True, capture_output=True, **kwargs)
 
     def learn(self, expected="No forbidden marker", actual="Forbidden marker present", rule="forbid", value="BAD"):
         args = ["learn","--scope","project:demo","--expected",expected,"--actual",actual]
