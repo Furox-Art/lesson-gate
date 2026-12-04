@@ -1,0 +1,35 @@
+# Repository-level lint and type-check configuration.
+#
+# The distributable package manifest stays in python/pyproject.toml; this file
+# deliberately carries no [build-system] or [project] table so it can never be
+# mistaken for a second build target. ruff and mypy both discover it from the
+# repository root and apply it to every Python file in the tree.
+
+[tool.ruff]
+# Matches `requires-python = ">=3.11"` in python/pyproject.toml.
+target-version = "py311"
+# The rule selection is intentionally left at ruff's own default set, which is
+# a superset of the rule families selected by the sibling Furox-Art
+# repositories. Narrowing it here would turn rules off, so nothing is selected
+# and nothing is ignored.
+
+[tool.mypy]
+python_version = "3.11"
+files = [
+  "integrations",
+  "npm/bin",
+  "python/src",
+  "skill/scripts",
+  "tests",
+]
+# `lesson_gate` is imported by name from the test suite and from
+# skill/scripts/lesson_agent.py, and `test_lesson_gate` is imported by the
+# other two test modules, so both roots have to be importable for the checker.
+mypy_path = ["python/src", "tests", "."]
+# The tree holds three standalone copies of the CLI (npm/bin, skill/scripts and
+# python/src/lesson_gate/cli.py). Without explicit package bases mypy derives the
+# module name `lesson_gate` for all three and refuses to run with
+# "Duplicate module named lesson_gate"; with them each copy keeps a distinct,
+# stable module name.
+explicit_package_bases = true
+warn_unused_configs = true
