@@ -166,14 +166,22 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command 
 ## Repository layout
 
 ```
+pyproject.toml             repository-level ruff and mypy configuration (no build target)
+integrations/
+  hermes/README.md         optional Hermes plugin install and behaviour notes
+  hermes/__init__.py       Hermes plugin adapter: hook registration and callbacks
+  hermes/plugin.yaml       Hermes plugin manifest
 npm/                       npm wrapper: lesson-gate launcher running the bundled lesson_gate.py
 python/                    PyPI distribution source (setuptools, src layout)
 skill/
   SKILL.md                 agent instructions
   scripts/lesson_gate.py   CLI, Python 3.11+, stdlib only
   scripts/lesson_gate.cjs  Node launcher that locates Python 3.11+
+  scripts/lesson_agent.py  platform-neutral persistent agent adapter
   references/schema.json   event schema for the JSONL ledger
   references/hooks.md      pre-commit and GitHub Actions snippets
+  references/agent-adapter.md     executable protocol of the persistent agent adapter
+  references/host-integration.md  host integration contract for chat and file hosts
 tests/                     unittest suite
 ```
 
