@@ -53,11 +53,12 @@ that matters and an encrypted channel will be arranged.
 
 | Version | Where it is published | Supported |
 | --- | --- | --- |
-| `0.6.1` | npm and PyPI (current release) | Yes |
+| `0.6.2` | npm and PyPI (current release) | Yes |
+| `0.6.1` | npm and PyPI | No — superseded by `0.6.2` |
 | `0.6.0` | npm and PyPI | No — superseded by `0.6.1` |
 | `0.0.0-stage` | npm only | No |
 
-Security fixes target the current release. Reproduce a report against `0.6.1`
+Security fixes target the current release. Reproduce a report against `0.6.2`
 or against `main` before submitting it.
 
 This repository has no git tags and no GitHub releases. The version of record
@@ -89,9 +90,9 @@ npm view lesson-gate dist.signatures
 ```
 
 PyPI publishes the `sha256` digest of every file on the release page at
-<https://pypi.org/project/lesson-gate/0.6.1/>; the wheel and sdist digests are
+<https://pypi.org/project/lesson-gate/0.6.2/>; the wheel and sdist digests are
 also served by the JSON API at
-<https://pypi.org/pypi/lesson-gate/0.6.1/json>.
+<https://pypi.org/pypi/lesson-gate/0.6.2/json>.
 
 ## Security model
 

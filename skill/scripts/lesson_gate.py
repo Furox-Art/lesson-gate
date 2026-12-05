@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 
 EXIT_OK = 0
 EXIT_FAIL = 1

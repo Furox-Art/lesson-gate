@@ -1,6 +1,6 @@
 {
   "name": "lesson-gate",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Deterministic mistake ledger for AI agents - a lesson counts as learned only when an executable check proves it",
   "license": "MIT",
   "author": "Furox-Art",

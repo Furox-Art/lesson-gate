@@ -36,7 +36,7 @@ body:
     attributes:
       label: Version and entry point
       description: Which version, and which entry point — PyPI console script, npm launcher, installed skill copy, or a local checkout?
-      placeholder: "0.6.1 from npm, lesson-gate launcher"
+      placeholder: "0.6.2 from npm, lesson-gate launcher"
     validations:
       required: true
 

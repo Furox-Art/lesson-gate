@@ -54,7 +54,7 @@ body:
     attributes:
       label: Version and install source
       description: Which version are you running, and was it installed from npm, PyPI, an installed skill copy, or a local checkout?
-      placeholder: "0.6.1 from PyPI"
+      placeholder: "0.6.2 from PyPI"
     validations:
       required: true
 
@@ -152,5 +152,5 @@ body:
           required: true
         - label: I removed tokens, credentials, private URLs and private paths from anything I pasted.
           required: true
-        - label: I can reproduce this on 0.6.1 or on `main`.
+        - label: I can reproduce this on 0.6.2 or on `main`.
           required: false

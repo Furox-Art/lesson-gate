@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lesson-gate"
-version = "0.6.1"
+version = "0.6.2"
 description = "Deterministic mistake ledger for AI agents - a lesson counts as learned only when an executable check proves it"
 readme = "README.md"
 requires-python = ">=3.11"
