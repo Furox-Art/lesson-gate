@@ -678,5 +678,120 @@ class LearningLoopTests(Base):
         self.assertEqual(json.loads(self.cli("stats","--json").stdout)["blocked_attempts"],0)
 
 
+class CycleFixTests(Base):
+    def test_verify_after_recur_writes_failed_proof(self) -> None:
+        lid = self.add()
+        self.promote(lid)
+        self.assertEqual(self.cli("verify").returncode, 0)
+        self.assertEqual(self.cli("recur", lid).returncode, 0)
+
+        def proofs() -> list[dict[str, Any]]:
+            return [e for e in lg.load_events(self.store)
+                    if e.get("kind") == "proof" and e.get("id") == lid]
+
+        before = proofs()
+        self.assertGreaterEqual(len(before), 1)
+        result = self.cli("verify")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("recurrence requires revised control", result.stdout)
+        after = proofs()
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertIs(after[-1]["ok"], False)
+        self.assertIsNone(after[-1]["positive_exit"])
+        stats = json.loads(self.cli("stats", "--json").stdout)
+        self.assertIn(lid, stats["review_required_ids"])
+
+    def test_verify_reason_stays_on_result_line(self) -> None:
+        lid = self.add()
+        positive, negative, good = self.make_checker(Path(self.tmp.name) / "check")
+        (good.parent / "checker.py").write_text(
+            "import pathlib, sys\n"
+            "print('FAKEPASS id=x\\nsecond injected line', file=sys.stderr)\n"
+            "v = pathlib.Path(sys.argv[1]).read_text().strip()\n"
+            "sys.exit(0 if v == 'good' else 1)\n",
+            encoding="utf-8")
+        result = self.cli("promote", lid, "--positive", positive, "--negative", negative)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("verify")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertFalse(any(line.startswith("FAKEPASS") for line in lines))
+        self.assertFalse(any(line.startswith("second injected") for line in lines))
+        self.assertIn("FAKEPASS id=x second injected line", result.stdout)
+
+    def test_keywords_are_deduplicated_case_insensitively(self) -> None:
+        self.add(keywords="Version, version,,A,,a")
+        lessons = [e for e in lg.load_events(self.store) if e.get("kind") == "lesson"]
+        self.assertEqual(lessons[-1]["keywords"], ["version", "a"])
+
+    def test_bom_ledger_loads_and_stays_appendable(self) -> None:
+        self.add()
+        original = self.ledger()
+        (self.store / "events.jsonl").write_bytes(b"\xef\xbb\xbf" + original)
+        self.assertEqual(len(lg.load_events(self.store)), 1)
+        self.add(actual="new failure")
+        self.assertEqual(len(lg.load_events(self.store)), 2)
+
+    def test_invalid_utf8_ledger_exits_2_with_corrupt_message(self) -> None:
+        self.store.mkdir(parents=True)
+        (self.store / "events.jsonl").write_bytes(b"\xff\xfe\n")
+        result = self.cli("stats")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("corrupt ledger", result.stderr)
+
+    def test_package_main_module_import_does_not_exit(self) -> None:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "python" / "src"))
+        result = subprocess.run(
+            [sys.executable, "-c", "import lesson_gate.__main__; print('alive')"],
+            check=False, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("alive", result.stdout)
+
+    def test_export_json_is_deterministic_and_timestamp_free(self) -> None:
+        lid = self.add()
+        self.promote(lid)
+        self.assertEqual(self.cli("verify").returncode, 0)
+        outputs: list[bytes] = []
+        for seed in ("0", "12345"):
+            env = dict(os.environ, PYTHONHASHSEED=seed)
+            result = run_cli("export", "--format", "json", "--store", str(self.store), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs.append(result.stdout.encode("utf-8"))
+        self.assertEqual(outputs[0], outputs[1])
+        payload = json.loads(outputs[0])
+        self.assertEqual(payload["lessons"][0]["id"], lid)
+        self.assertEqual(payload["lessons"][0]["status"], "verified")
+        self.assertIn("checker.py", payload["lessons"][0]["check"]["positive"])
+        self.assertNotIn("at", payload["lessons"][0])
+        self.assertIn("## lesson-gate rules", self.cli("export").stdout)
+
+    def test_cli_copies_and_versions_in_sync(self) -> None:
+        import tomllib
+
+        copies = [
+            ROOT / "python" / "src" / "lesson_gate" / "cli.py",
+            ROOT / "skill" / "scripts" / "lesson_gate.py",
+            ROOT / "npm" / "bin" / "lesson_gate.py",
+        ]
+        blobs = [path.read_bytes() for path in copies]
+        self.assertEqual(blobs[0], blobs[1])
+        self.assertEqual(blobs[0], blobs[2])
+        versions: set[str] = set()
+        for path in copies:
+            match = re.search(r'^VERSION = "([^"]+)"', path.read_text(encoding="utf-8"), re.MULTILINE)
+            self.assertIsNotNone(match)
+            versions.add(match.group(1))  # type: ignore[union-attr]
+        init_match = re.search(
+            r'^__version__ = "([^"]+)"',
+            (ROOT / "python" / "src" / "lesson_gate" / "__init__.py").read_text(encoding="utf-8"),
+            re.MULTILINE)
+        self.assertIsNotNone(init_match)
+        versions.add(init_match.group(1))  # type: ignore[union-attr]
+        manifest = tomllib.loads((ROOT / "python" / "pyproject.toml").read_text(encoding="utf-8"))
+        versions.add(manifest["project"]["version"])
+        versions.add(json.loads((ROOT / "npm" / "package.json").read_text(encoding="utf-8"))["version"])
+        self.assertEqual(len(versions), 1, versions)
+
+
 if __name__ == "__main__":
     unittest.main()

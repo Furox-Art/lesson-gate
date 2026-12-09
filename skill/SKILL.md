@@ -78,16 +78,18 @@ If Node is unavailable, run `python3 <skill-dir>/scripts/lesson_gate.py` with th
 
 | command | purpose |
 |---|---|
-| `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; duplicate content records a repeat |
-| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output]` | attach an executable check |
-| `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on any failure or unrunnable check |
+| `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b] [--dry-run]` | record a lesson; duplicate content records a repeat |
+| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output] [--dry-run]` | attach an executable check |
+| `verify [--scope K:V ...] [--timeout N] [--record] [--trusted-execution] [--dry-run]` | run and record every check; exit 1 on any failure or unrunnable check |
 | `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
-| `gate --phase PHASE [--scope K:V ...] [--artifact FILE]` | strict task boundary |
-| `guard --scope K:V --label LABEL -- COMMAND ...` | enforce both gates and stage stdout |
-| `recur ID` | invalidate a lesson after recurrence |
-| `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
+| `gate --phase PHASE [--scope K:V ...] [--timeout N] [--artifact FILE] [--trusted-execution]` | strict task boundary; exit 1 when blocked |
+| `guard --scope K:V [--also-scope K:V] --label LABEL [--trigger command_failure\|ci_failure] [--timeout N] [--trusted-execution] -- COMMAND ...` | enforce both gates and stage stdout |
+| `recur ID [--dry-run]` | invalidate a lesson after recurrence |
+| `run --scope K:V --label LABEL [--trigger command_failure\|ci_failure] -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
-| `export [--include-open]` | verified rules, timestamps excluded |
+| `export [--format agents\|json] [--include-open]` | verified rules, timestamps excluded; `json` emits one deterministic JSON object |
+
+All commands accept `--store DIR`. `lesson_agent.py` (same directory) takes `--store DIR [--timeout N]` plus `learn`, `revise`, `suggest`, `audit`, `recall`, `task`, or `checkpoint`; see `references/agent-adapter.md`.
 
 Ledger commands add, promote and verify support `--dry-run` and writes zero bytes. Checker commands use POSIX-style splitting and one self-contained Python checker plus one fixture argument; use forward slashes on Windows.
 
@@ -131,3 +133,5 @@ The wrapper preserves the command exit code and records only the supplied nonsec
 
 - `references/schema.json` - event schema for the JSONL ledger.
 - `references/hooks.md` - pre-commit and GitHub Actions snippets.
+- `references/agent-adapter.md` - executable protocol of the persistent agent adapter.
+- `references/host-integration.md` - host integration contract for chat and file hosts.

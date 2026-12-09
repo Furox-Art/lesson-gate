@@ -28,7 +28,7 @@ lesson-gate export
 lesson-gate --help
 ```
 
-The launcher checks `LESSON_GATE_PYTHON`, `py -3` on Windows, then `python3`/`python` on `PATH`, and uses the first interpreter reporting Python 3.11+. Set `LESSON_GATE_PYTHON` to select a specific interpreter.
+The launcher checks `LESSON_GATE_PYTHON`, `py -3` on Windows, per-user Python installs under `%LOCALAPPDATA%\Programs\Python\Python3xx\python.exe` (newest first) on Windows, then `python3`/`python` on `PATH`, and uses the first interpreter reporting Python 3.11+. Set `LESSON_GATE_PYTHON` to select a specific interpreter.
 
 All ledger behavior, environment variables and command documentation are the same as upstream; see the [repository README](https://github.com/Furox-Art/lesson-gate#readme).
 

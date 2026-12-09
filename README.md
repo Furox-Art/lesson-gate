@@ -134,25 +134,27 @@ The ledger defaults to `~/.qoder/lesson-gate`. Override it with `--store DIR` or
 
 | command | purpose |
 |---|---|
-| `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b]` | record a lesson; identical content records a repeat |
-| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output]` | attach an executable check |
-| `verify [--timeout 120] [--trusted-execution]` | run and record every check; exit 1 on a failing or unrunnable check |
+| `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b] [--dry-run]` | record a lesson; identical content records a repeat |
+| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output] [--dry-run]` | attach an executable check |
+| `verify [--scope K:V ...] [--timeout N] [--record] [--trusted-execution] [--dry-run]` | run and record every check; exit 1 on a failing or unrunnable check |
 | `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
-| `gate --phase PHASE [--scope K:V ...] [--artifact FILE]` | reverify and enforce all applicable lessons at a task boundary |
-| `guard --scope K:V --label LABEL -- COMMAND ...` | gate a host task and hold stdout until delivery passes |
-| `recur ID` | record an escaped recurrence and require a revised control |
-| `run --scope K:V --label LABEL -- COMMAND ...` | execute an authorized command and capture failure |
+| `gate --phase PHASE [--scope K:V ...] [--timeout N] [--artifact FILE] [--trusted-execution]` | reverify and enforce all applicable lessons at a task boundary; exit 1 when blocked |
+| `guard --scope K:V [--also-scope K:V] --label LABEL [--trigger command_failure\|ci_failure] [--timeout N] [--trusted-execution] -- COMMAND ...` | gate a host task and hold stdout until delivery passes |
+| `recur ID [--dry-run]` | record an escaped recurrence and require a revised control |
+| `run --scope K:V --label LABEL [--trigger command_failure\|ci_failure] -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
-| `export [--include-open]` | verified rules, timestamps excluded |
+| `export [--format agents\|json] [--include-open]` | verified rules, timestamps excluded; `json` emits one deterministic JSON object |
 
-Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command strings are split POSIX-style. Use the same Python interpreter as the CLI, a self-contained checker file, and one fixture argument. Use forward slashes on Windows.
+Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command strings are split POSIX-style. Use the same Python interpreter as the CLI, a self-contained checker file, and one fixture argument. Use forward slashes on Windows. All commands accept `--store DIR` to override the ledger directory.
+
+`skill/scripts/lesson_agent.py` is the separate host-owned persistent adapter; it takes `--store DIR [--timeout N]` plus one of `learn`, `revise`, `suggest`, `audit`, `recall`, `task`, or `checkpoint`. See `skill/references/agent-adapter.md`.
 
 ## Exit codes
 
 | code | meaning |
 |---|---|
 | 0 | success; for `verify` every check passed |
-| 1 | `verify` had a failing or unrunnable check; `preflight` found unverified matched lessons |
+| 1 | `verify` had a failing or unrunnable check; `preflight` found unverified matched lessons; `gate`/`guard` blocked at a task boundary |
 | 2 | invalid input, corrupt ledger, or missing interpreter |
 
 ## Determinism
@@ -191,6 +193,16 @@ Run the tests:
 python -m unittest discover -s tests -v
 ```
 
+Run the same lint and type checks as CI (pinned versions in `CONTRIBUTING.md`):
+
+```sh
+python -m ruff check .
+python -m mypy
+python -m mypy --platform win32
+```
+
+See `CONTRIBUTING.md` for the pinned tool versions and the CLI smoke test.
+
 ## Releasing
 
 Both registries are published manually; `.github/workflows/` contains only
@@ -199,8 +211,12 @@ these steps in lockstep so the
 npm wrapper and the PyPI package stay on the same version:
 
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
-   value, and keep the version strings in `python/README.md` and `npm/README.md`
-   current.
+   value, keep the version strings in `python/README.md` and `npm/README.md`
+   current, and set `VERSION` in all three CLI copies
+   (`python/src/lesson_gate/cli.py`, `skill/scripts/lesson_gate.py`,
+   `npm/bin/lesson_gate.py`) plus `__version__` in
+   `python/src/lesson_gate/__init__.py` to the same value, otherwise
+   `--version` keeps reporting the old version.
 2. Run the test suite (`python -m unittest discover -s tests -v`) and commit.
 3. With `build` and `twine` installed, build and upload the Python distribution
    from `python/`:

@@ -160,8 +160,11 @@ Both registries are published manually; there is no release script and no
 publish workflow. Keep the two distributions on the same version:
 
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
-   value, and update the version strings in `python/README.md` and
-   `npm/README.md`.
+   value, update the version strings in `python/README.md` and
+   `npm/README.md`, and set `VERSION` in all three CLI copies
+   (`python/src/lesson_gate/cli.py`, `skill/scripts/lesson_gate.py`,
+   `npm/bin/lesson_gate.py`) plus `__version__` in
+   `python/src/lesson_gate/__init__.py` to the same value.
 2. Run the test suite and commit.
 3. With `build` and `twine` installed, publish from `python/`:
 

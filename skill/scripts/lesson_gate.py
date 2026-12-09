@@ -208,22 +208,25 @@ def load_events(store: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
     checks: set[str] = set()
-    with open(path, "r", encoding="utf-8", newline="") as handle:
-        for number, raw in enumerate(handle, 1):
-            if not raw.endswith("\n"):
-                raise LedgerError(f"corrupt ledger at line {number}: missing LF terminator")
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                event = json.loads(raw, object_pairs_hook=unique_object)
-            except json.JSONDecodeError as exc:
-                raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
-            try:
-                validate_event(event, seen, checks)
-            except LedgerError as exc:
-                raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
-            events.append(event)
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        try:
+            for number, raw in enumerate(handle, 1):
+                if not raw.endswith("\n"):
+                    raise LedgerError(f"corrupt ledger at line {number}: missing LF terminator")
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw, object_pairs_hook=unique_object)
+                except json.JSONDecodeError as exc:
+                    raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
+                try:
+                    validate_event(event, seen, checks)
+                except LedgerError as exc:
+                    raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
+                events.append(event)
+        except UnicodeDecodeError as exc:
+            raise LedgerError(f"corrupt ledger: {exc}") from exc
     return events
 
 
@@ -393,7 +396,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         raise LedgerError("--expected must not be empty")
     if not actual:
         raise LedgerError("--actual must not be empty")
-    keywords = [item.strip().casefold() for item in args.keywords.split(",") if item.strip()]
+    keywords = list(dict.fromkeys(
+        item.strip().casefold() for item in args.keywords.split(",") if item.strip()))
     lesson_id = compute_id(scope_kind, scope_value, args.category, expected, actual)
     store = resolve_store(args.store)
     rows = fold(load_events(store))
@@ -489,6 +493,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if row["needs_review"]:
             print(f"FAIL id={lesson_id} recurrence requires revised control and promotion")
             failures += 1
+            results.append((lesson_id, None, None, False, None))
             continue
         fingerprint: str | None = None
         try:
@@ -509,7 +514,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         ok = fingerprint is not None and fingerprint == check_fingerprint(check) and positive_exit == 0 and negative_exit == 1
         if not ok:
             failures += 1
-        reason = positive_error or negative_error
+        raw_reason = positive_error or negative_error
+        reason = " ".join(raw_reason.split())
         suffix = f" reason={reason}" if reason else ""
         print(
             f"{'PASS' if ok else 'FAIL'} id={lesson_id} "
@@ -631,6 +637,21 @@ def cmd_export(args: argparse.Namespace) -> int:
         if row["status"] == "verified" or (args.include_open and row["status"] != "verified")
     ]
     selected.sort(key=lambda item: (str(item[1]["lesson"].get("category", "")), item[0]))
+    if args.format == "json":
+        exported: list[dict[str, Any]] = []
+        for lesson_id, row in selected:
+            lesson = row["lesson"]
+            check = row["check"]
+            exported.append({
+                "id": lesson_id,
+                "category": lesson.get("category"),
+                "expected": lesson.get("expected"),
+                "status": row["status"],
+                "check": ({"positive": check["positive"], "negative": check["negative"]}
+                          if check is not None else None),
+            })
+        print(canonical({"lessons": exported}))
+        return EXIT_OK
     print("## lesson-gate rules")
     if not selected:
         print()
@@ -845,7 +866,7 @@ def build_parser() -> argparse.ArgumentParser:
     stats.set_defaults(func=cmd_stats)
 
     export = sub.add_parser("export", parents=[common], help="print verified rules")
-    export.add_argument("--format", choices=("agents",), default="agents")
+    export.add_argument("--format", choices=("agents", "json"), default="agents")
     export.add_argument("--include-open", action="store_true")
     export.set_defaults(func=cmd_export)
 
