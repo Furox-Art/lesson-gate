@@ -19,6 +19,7 @@ class AgentTests(unittest.TestCase):
         self.store = self.root / "ledger"
 
     def call(self, *args: object, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs.setdefault("timeout", 120)
         return subprocess.run([sys.executable, str(AGENT), "--store", str(self.store),
                                *map(str,args)], check=False, text=True, capture_output=True, **kwargs)
 

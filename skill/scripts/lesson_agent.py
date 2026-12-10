@@ -194,7 +194,12 @@ def suggest(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def ledger_digest(store: Path) -> str:
     path = lg.events_path(store)
-    return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+    digest = hashlib.sha256()
+    if path.exists():
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
 
 
 def audit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -224,7 +229,10 @@ def read_candidate(path: Path) -> str:
         raw = f.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise lg.LedgerError("worker response exceeds 1 MiB")
-    obj = json.loads(raw, object_pairs_hook=lg.unique_object)
+    try:
+        obj = json.loads(raw, object_pairs_hook=lg.unique_object)
+    except RecursionError as exc:
+        raise lg.LedgerError("worker response nesting exceeds the supported depth") from exc
     if not isinstance(obj, dict) or set(obj) != {"candidate"} or not isinstance(obj["candidate"], str):
         raise lg.LedgerError("worker must return one JSON object containing candidate string")
     candidate: str = obj["candidate"]
@@ -308,17 +316,47 @@ def check_prefix(store: Path, path: Path, require: bool) -> dict[str, Any]:
         raise lg.LedgerError("checkpoint must be outside the ledger directory")
     lg.load_events(store)
     ledger = lg.events_path(store)
-    data = ledger.read_bytes() if ledger.exists() else b""
+    expected_size: int | None = None
+    expected_sha: Any = None
     if path.exists():
-        old = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=lg.unique_object)
+        with path.open("rb") as handle:
+            raw = handle.read(1048576 + 1)
+        if len(raw) > 1048576:
+            raise lg.LedgerError("invalid trusted checkpoint")
+        try:
+            old = json.loads(raw.decode("utf-8"), object_pairs_hook=lg.unique_object)
+        except (ValueError, RecursionError) as exc:
+            raise lg.LedgerError("invalid trusted checkpoint") from exc
         if not isinstance(old, dict) or set(old) != {"bytes","sha256"}:
             raise lg.LedgerError("invalid trusted checkpoint")
-        size = old["bytes"]
-        if type(size) is not int or size < 0 or size > len(data) or hashlib.sha256(data[:size]).hexdigest() != old["sha256"]:
+        expected_size = old["bytes"]
+        expected_sha = old["sha256"]
+        if type(expected_size) is not int or expected_size < 0:
             raise lg.LedgerError("ledger differs from trusted checkpoint")
     elif require:
         raise lg.LedgerError("trusted checkpoint missing")
-    return {"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()}
+    # Stream the ledger once: total size, full digest, and the trusted
+    # prefix digest are all computed without holding the file in memory.
+    full = hashlib.sha256()
+    prefix = hashlib.sha256()
+    total = 0
+    remaining = expected_size or 0
+    if ledger.exists():
+        with ledger.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                full.update(chunk)
+                if remaining > 0:
+                    part = chunk[:remaining]
+                    prefix.update(part)
+                    remaining -= len(part)
+    if expected_size is not None and (
+            expected_size > total or prefix.hexdigest() != expected_sha):
+        raise lg.LedgerError("ledger differs from trusted checkpoint")
+    return {"bytes": total, "sha256": full.hexdigest()}
 
 
 def checkpoint(args: argparse.Namespace) -> dict[str, Any]:
@@ -372,9 +410,9 @@ def main() -> int:
     p.add_argument("action", choices=("save","check"))
     p.add_argument("--checkpoint", type=Path, required=True)
     args = parser.parse_args()
-    args.store = lg.resolve_store(args.store).resolve()
     try:
-        if args.timeout <= 0 or getattr(args,"worker_timeout",1) <= 0:
+        args.store = lg.resolve_store(args.store).resolve()
+        if not lg._valid_timeout(args.timeout) or not lg._valid_timeout(getattr(args, "worker_timeout", 1)):
             raise lg.LedgerError("timeouts must be positive")
         if args.command == "task":
             return task(args)
@@ -396,7 +434,7 @@ def main() -> int:
                 result = memory(args.store,args.scope,args.query)
         print(lg.canonical(result))
         return 1 if args.command in ("learn","revise") and result["status"] != "verified" else 0
-    except (lg.LedgerError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (lg.LedgerError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         print(f"lesson-agent: {exc}", file=sys.stderr)
         return 2
 

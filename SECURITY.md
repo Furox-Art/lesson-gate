@@ -61,13 +61,16 @@ that matters and an encrypted channel will be arranged.
 Security fixes target the current release. Reproduce a report against `0.6.2`
 or against `main` before submitting it.
 
-This repository has no git tags and no GitHub releases. The version of record
-is the `version` field in `python/pyproject.toml` and `npm/package.json`, which
-must match the `VERSION` constant in each of the three standalone copies of the
-CLI (`npm/bin/lesson_gate.py`, `skill/scripts/lesson_gate.py`,
-`python/src/lesson_gate/cli.py`).
+Releases are tagged (`v0.6.2` is the current tag) but no GitHub Releases are
+published. The version of record is the `version` field in
+`python/pyproject.toml` and `npm/package.json`, which must match the `VERSION`
+constant in each of the three standalone copies of the CLI
+(`npm/bin/lesson_gate.py`, `skill/scripts/lesson_gate.py`,
+`python/src/lesson_gate/cli.py`) and `__version__` in
+`python/src/lesson_gate/__init__.py`.
 
-Only `main` is exercised by CI (`.github/workflows/ci.yml`): unit tests on
+`main` and `master` pushes and every pull request are exercised by CI
+(`.github/workflows/ci.yml`): unit tests on
 Python 3.11, 3.12 and 3.13, and lint plus type-check on Python 3.12, all on
 `ubuntu-latest`. Earlier published versions are not tested.
 
@@ -126,7 +129,9 @@ What the tool executes, and under which constraints:
 - **Interpreter selection.** The Node launcher (`skill/scripts/lesson_gate.cjs`
   and the published `npm/bin/lesson-gate.js`) picks the first interpreter
   reporting Python 3.11+ from `LESSON_GATE_PYTHON`, then `py -3` on Windows,
-  then `python3` / `python` on `PATH`.
+  then the newest per-user Python under
+  `%LOCALAPPDATA%\Programs\Python\Python3xx\python.exe` on Windows, then
+  `python3` / `python` on `PATH`.
 - **Dependencies.** The Python distribution has no runtime dependencies beyond
   the standard library, and the npm package declares no dependencies. Lint and
   type-check tooling (`ruff`, `mypy`) is installed by CI only and is never

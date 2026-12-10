@@ -26,6 +26,7 @@ def run_cli(*args: object, env: dict[str, str] | None = None,
         encoding="utf-8",
         env=env,
         cwd=cwd,
+        timeout=120,
     )
 
 
@@ -33,7 +34,7 @@ def sandbox_available() -> bool:
     if sys.platform != "linux" or not shutil.which("bwrap"):
         return False
     return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"],
-                          check=False, capture_output=True).returncode == 0
+                          check=False, capture_output=True, timeout=10).returncode == 0
 
 
 SANDBOX_AVAILABLE = sandbox_available()
@@ -346,6 +347,10 @@ class LedgerTerminationTests(Base):
         original = self.ledger()
         node = shutil.which("node")
         self.assertIsNotNone(node, "Node is required to exercise the npm launcher")
+        node_major = int(subprocess.run(
+            [str(node), "--version"], check=False, capture_output=True, text=True, timeout=10,
+        ).stdout.strip().lstrip("v").split(".", 1)[0])
+        self.assertGreaterEqual(node_major, 18)
         env = dict(os.environ, LESSON_GATE_PYTHON=sys.executable,
                    PYTHONPATH=str(ROOT / "python" / "src"))
         launchers = (
@@ -791,6 +796,11 @@ class CycleFixTests(Base):
         versions.add(manifest["project"]["version"])
         versions.add(json.loads((ROOT / "npm" / "package.json").read_text(encoding="utf-8"))["version"])
         self.assertEqual(len(versions), 1, versions)
+        (version,) = versions
+        self.assertIn(f"Version **{version}**", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"`{version}`", (ROOT / "SECURITY.md").read_text(encoding="utf-8"))
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertIn(f"version: {version}", citation)
 
 
 if __name__ == "__main__":

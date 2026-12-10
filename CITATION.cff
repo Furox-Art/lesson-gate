@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "lesson-gate"
+abstract: "A deterministic mistake ledger: lessons are proven by executable positive/negative checks and recorded in an append-only JSONL ledger."
+# Keep `version` and `date-released` in lockstep with python/pyproject.toml
+# and npm/package.json at release time.
+version: 0.6.2
+date-released: "2026-12-05"
+authors:
+  - family-names: "Furox-Art"
+url: "https://github.com/Furox-Art/lesson-gate"
+repository-code: "https://github.com/Furox-Art/lesson-gate"
+licence: MIT
+preferred-citation:
+  type: software
+  title: "lesson-gate"
+  authors:
+    - family-names: "Furox-Art"
+  year: 2026
+  version: 0.6.2
+  url: "https://github.com/Furox-Art/lesson-gate"

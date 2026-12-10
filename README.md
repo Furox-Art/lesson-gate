@@ -163,7 +163,7 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command 
 - The ledger is append-only JSONL with sorted keys and LF endings. Local writers use an exclusive lock.
 - `export` omits timestamps and is byte-identical across runs and `PYTHONHASHSEED` values.
 - A corrupt or unreadable ledger exits 2 and writes nothing, including when its final record lacks an LF terminator; it is never silently repaired by an append.
-- Ledger commands add, promote and verify support `--dry-run`, which writes zero bytes.
+- Ledger commands add, promote, verify and recur support `--dry-run`, which writes zero bytes.
 
 ## Repository layout
 
@@ -211,8 +211,9 @@ these steps in lockstep so the
 npm wrapper and the PyPI package stay on the same version:
 
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
-   value, keep the version strings in `python/README.md` and `npm/README.md`
-   current, and set `VERSION` in all three CLI copies
+   value, keep the version strings in this README, `python/README.md`,
+   `npm/README.md`, `SECURITY.md`'s supported table and the issue-template
+   placeholders current, and set `VERSION` in all three CLI copies
    (`python/src/lesson_gate/cli.py`, `skill/scripts/lesson_gate.py`,
    `npm/bin/lesson_gate.py`) plus `__version__` in
    `python/src/lesson_gate/__init__.py` to the same value, otherwise
@@ -263,6 +264,8 @@ The wrapper preserves the command exit code and records only the supplied nonsec
 - Lessons without a check stay `open`; `stats` shows that debt.
 - The ledger is plain text. Do not put tokens, passwords, or private URLs in it.
 
-## License
+## License and citation
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. Cite this software using [CITATION.cff](CITATION.cff).
+See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).

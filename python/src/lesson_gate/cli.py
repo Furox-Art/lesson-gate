@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import selectors
 import shlex
 import shutil
 import subprocess
@@ -32,6 +34,30 @@ VERSION = "0.6.2"
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
+
+_MAX_LEDGER_LINE_CHARS = 16 * 1024 * 1024
+_MAX_CHECK_FILE_BYTES = 16 * 1024 * 1024
+_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+_MAX_TIMEOUT_SECONDS = 3600
+
+
+def _valid_timeout(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return 0 < value <= _MAX_TIMEOUT_SECONDS
+    return math.isfinite(value) and 0 < value <= _MAX_TIMEOUT_SECONDS
+
+
+def _timeout_arg(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout value: {text!r}") from exc
+    if not 0 < value <= _MAX_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be between 1 and {_MAX_TIMEOUT_SECONDS} seconds")
+    return value
 
 TRIGGERS = ("correction", "command_failure", "ci_failure", "self_audit")
 SCOPE_KINDS = ("user", "project", "repo")
@@ -137,6 +163,19 @@ def ledger_lock(store: Path) -> Iterator[None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _reject_nul(value: Any) -> None:
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise LedgerError("nul character in ledger event")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_nul(key)
+            _reject_nul(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_nul(item)
+
+
 def validate_event(e: Any, seen: set[str], checks: set[str]) -> None:
     def need(ok: bool, msg: str) -> None:
         if not ok:
@@ -146,6 +185,7 @@ def validate_event(e: Any, seen: set[str], checks: set[str]) -> None:
     def nonempty(x: Any) -> bool:
         return isinstance(x, str) and bool(x.strip())
     need(isinstance(e, dict), "event is not an object")
+    _reject_nul(e)
     kind = e.get("kind")
     fields = {"lesson": {"signature","scope","trigger","category","expected","actual","evidence","keywords"},
               "repeat": set(), "blocked": set(), "check": {"positive","negative","cwd"},
@@ -209,8 +249,17 @@ def load_events(store: Path) -> list[dict[str, Any]]:
     seen: set[str] = set()
     checks: set[str] = set()
     with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        number = 0
         try:
-            for number, raw in enumerate(handle, 1):
+            while True:
+                raw = handle.readline(_MAX_LEDGER_LINE_CHARS + 1)
+                if not raw:
+                    break
+                number += 1
+                if len(raw) > _MAX_LEDGER_LINE_CHARS:
+                    raise LedgerError(
+                        f"corrupt ledger at line {number}: line exceeds "
+                        f"{_MAX_LEDGER_LINE_CHARS} characters")
                 if not raw.endswith("\n"):
                     raise LedgerError(f"corrupt ledger at line {number}: missing LF terminator")
                 raw = raw.strip()
@@ -218,12 +267,15 @@ def load_events(store: Path) -> list[dict[str, Any]]:
                     continue
                 try:
                     event = json.loads(raw, object_pairs_hook=unique_object)
-                except json.JSONDecodeError as exc:
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                     raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
                 try:
                     validate_event(event, seen, checks)
                 except LedgerError as exc:
                     raise LedgerError(f"corrupt ledger at line {number}: {exc}") from exc
+                except UnicodeError as exc:
+                    raise LedgerError(
+                        f"corrupt ledger at line {number}: invalid Unicode text") from exc
                 events.append(event)
         except UnicodeDecodeError as exc:
             raise LedgerError(f"corrupt ledger: {exc}") from exc
@@ -305,8 +357,19 @@ def split_command(command: str) -> list[str]:
     return parts
 
 
+def _read_bounded(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        data = handle.read(_MAX_CHECK_FILE_BYTES + 1)
+    if len(data) > _MAX_CHECK_FILE_BYTES:
+        raise LedgerError(
+            f"checker input exceeds {_MAX_CHECK_FILE_BYTES} bytes: {path.name}")
+    return data
+
+
 def check_inputs(check: dict[str, Any]) -> list[Path]:
     pos, neg = split_command(check["positive"]), split_command(check["negative"])
+    if any("\x00" in token for token in (*pos, *neg)):
+        raise LedgerError("checker command contains a nul character")
     if len(pos) != 3 or len(neg) != 3 or pos[:2] != neg[:2] or pos[2] == neg[2]:
         raise LedgerError("use the same Python checker with distinct final fixture arguments")
     exe = shutil.which(pos[0])
@@ -316,7 +379,7 @@ def check_inputs(check: dict[str, Any]) -> list[Path]:
     paths = [(base / arg).resolve() for arg in (pos[1], pos[2], neg[2])]
     if not all(p.is_file() for p in paths):
         raise LedgerError("checker and both fixtures must exist as files")
-    if len(set(paths)) != 3 or paths[1].read_bytes() == paths[2].read_bytes():
+    if len(set(paths)) != 3 or _read_bounded(paths[1]) == _read_bounded(paths[2]):
         raise LedgerError("checker and fixtures must be distinct; fixture contents must differ")
     return paths
 
@@ -327,7 +390,7 @@ def control_hash(contents: list[bytes]) -> str:
 
 def check_material(check: dict[str, Any]) -> tuple[str, list[bytes]]:
     paths = check_inputs(check)
-    contents = [p.read_bytes() for p in paths]
+    contents = [_read_bounded(p) for p in paths]
     if contents[1] == contents[2]:
         raise LedgerError("fixture contents must differ")
     if "control_hash" in check and control_hash(contents) != check["control_hash"]:
@@ -340,12 +403,14 @@ def check_material(check: dict[str, Any]) -> tuple[str, list[bytes]]:
 def check_fingerprint(check: dict[str, Any]) -> str | None:
     try:
         return check_material(check)[0]
-    except (LedgerError, OSError):
+    except (LedgerError, OSError, UnicodeError, ValueError, RecursionError):
         return None
 
 
 
 def run_checker(paths: list[Path], fixture_index: int, timeout: float, trusted: bool) -> tuple[int | None, str]:
+    if not _valid_timeout(timeout):
+        return None, "invalid checker timeout"
     checker, fixture = paths[0], paths[fixture_index]
     exe = str(Path(sys.executable).resolve())
     if trusted:
@@ -373,14 +438,23 @@ def run_checker(paths: list[Path], fixture_index: int, timeout: float, trusted: 
                     "--chdir", "/work", "--", exe, "-I", "/work/checker.py", "/work/fixture"]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         cwd = None
-    try:
-        result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout, check=False,
-                                capture_output=True, text=True, encoding="utf-8", errors="replace")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, str(exc)
-    if result.stderr.startswith("bwrap:") or "Traceback (most recent call last):" in result.stderr:
-        return None, result.stderr[-500:].strip()
-    return result.returncode, result.stderr[-500:].strip()
+    # Spool output to temporary files: capture_output would buffer an
+    # unbounded checker flood in this process's memory before any slice.
+    with tempfile.TemporaryFile(mode="w+b") as outlog, \
+            tempfile.TemporaryFile(mode="w+b") as errlog:
+        try:
+            result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
+                                    check=False, stdin=subprocess.DEVNULL,
+                                    stdout=outlog, stderr=errlog)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, str(exc)
+        errlog.seek(0, os.SEEK_END)
+        err_size = errlog.tell()
+        errlog.seek(max(0, err_size - 65536))
+        stderr_text = errlog.read(min(err_size, 65536)).decode("utf-8", "replace")
+    if stderr_text.startswith("bwrap:") or "Traceback (most recent call last):" in stderr_text:
+        return None, stderr_text[-500:].strip()
+    return result.returncode, stderr_text[-500:].strip()
 
 
 
@@ -670,6 +744,55 @@ def cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_bounded(command: list[str], output: Any, timeout: float) -> tuple[int, bool]:
+    """Run a host command spooling stdout to ``output`` under a byte cap.
+
+    Returns (exit_code, overflowed). Overflow maps to 124; a deadline
+    expiry raises TimeoutExpired for the caller to report. The drain
+    loop is single-threaded (selectors own the pipe), so a grandchild
+    inheriting stdout can neither strand buffered tail bytes nor hold
+    the run open after the host exits.
+    """
+    process = subprocess.Popen(command, shell=False, stdout=subprocess.PIPE)
+    assert process.stdout is not None
+    fd = process.stdout.fileno()
+    overflow = False
+    total = 0
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    deadline = time.monotonic() + timeout
+    idle_after_exit = 0
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                process.wait()
+                raise subprocess.TimeoutExpired(command, timeout)
+            events = selector.select(timeout=min(0.05, remaining))
+            if events:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                idle_after_exit = 0
+                total += len(chunk)
+                if total > _MAX_ARTIFACT_BYTES:
+                    overflow = True
+                    process.kill()
+                    break
+                output.write(chunk)
+                continue
+            if process.poll() is not None:
+                idle_after_exit += 1
+                if idle_after_exit >= 10:
+                    break
+    finally:
+        selector.close()
+    code = process.wait()
+    process.stdout.close()
+    return (124 if overflow else code), overflow
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     scope_kind, scope_value = parse_scope(args.scope)
     if not normalize_text(args.label):
@@ -683,9 +806,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         load_events(store)
     with ledger_lock(store):
         fold(load_events(store))
+    timeout = getattr(args, "timeout", _MAX_TIMEOUT_SECONDS)
+    if not _valid_timeout(timeout):
+        raise LedgerError("invalid timeout")
+    output = getattr(args, "output", None)
     try:
-        code = subprocess.run(command, shell=False, check=False,
-                              stdout=getattr(args, "output", None)).returncode
+        if output is None:
+            code = subprocess.run(command, shell=False, check=False,
+                                  timeout=timeout).returncode
+        else:
+            code, overflow = _run_bounded(command, output, timeout)
+            if overflow:
+                print(f"run: output exceeds {_MAX_ARTIFACT_BYTES} bytes",
+                      file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"run: timed out after {timeout} seconds", file=sys.stderr)
+        code = 124
     except OSError as exc:
         print(f"run: {exc}", file=sys.stderr)
         code = 127
@@ -729,9 +865,13 @@ def verify_output(args: argparse.Namespace) -> int:
     if not path.is_file():
         print("delivery: staged output is missing")
         return EXIT_FAIL
-    with path.open("rb") as handle:
-        payload = handle.read(16 * 1024 * 1024 + 1)
-    if len(payload) > 16 * 1024 * 1024:
+    try:
+        with path.open("rb") as handle:
+            payload = handle.read(_MAX_ARTIFACT_BYTES + 1)
+    except OSError:
+        print("delivery: staged output is missing")
+        return EXIT_FAIL
+    if len(payload) > _MAX_ARTIFACT_BYTES:
         print("delivery: staged output exceeds 16 MiB")
         return EXIT_FAIL
     failed = False
@@ -800,14 +940,33 @@ def cmd_guard(args: argparse.Namespace) -> int:
     # Hold stdout until delivery passes. Host side effects and stderr cannot be undone.
     with tempfile.TemporaryDirectory(prefix="lesson-gate-guard-") as directory:
         staged = Path(directory) / "output"
+        snapshot = Path(directory) / "checked"
         with staged.open("wb") as output:
             args.output = output
             code = cmd_run(args)
-        end = gate("delivery", str(staged))
+        # Snapshot the staged bytes the delivery gate will check and
+        # release exactly those: a daemon inheriting the staged stdout
+        # must not alter released bytes after the check has passed.
+        oversized = False
+        with staged.open("rb") as source, snapshot.open("wb") as dest:
+            total = 0
+            while True:
+                chunk = source.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_ARTIFACT_BYTES:
+                    oversized = True
+                    break
+                dest.write(chunk)
+        if oversized:
+            print("guard: task stdout withheld", flush=True)
+            return code if code != EXIT_OK else EXIT_FAIL
+        end = gate("delivery", str(snapshot))
         if code != EXIT_OK or end != EXIT_OK:
             print("guard: task stdout withheld", flush=True)
             return code if code != EXIT_OK else end
-        with staged.open("rb") as released:
+        with snapshot.open("rb") as released:
             sys.stdout.flush()
             shutil.copyfileobj(released, sys.stdout.buffer)
             sys.stdout.buffer.flush()
@@ -850,7 +1009,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--record", action="store_true", help="compatibility flag; verification always records proof")
     verify.add_argument("--trusted-execution", action="store_true", help="explicitly run trusted checkers without sandbox")
     verify.add_argument("--dry-run", action="store_true", help="print planned work, run nothing")
-    verify.add_argument("--timeout", type=int, default=120)
+    verify.add_argument("--timeout", type=_timeout_arg, default=120)
     verify.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
     verify.set_defaults(func=cmd_verify)
 
@@ -874,6 +1033,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--scope", required=True)
     run.add_argument("--label", required=True, help="nonsecret stable label for the command")
     run.add_argument("--trigger", choices=("command_failure","ci_failure"), default="command_failure")
+    run.add_argument("--timeout", type=_timeout_arg, default=_MAX_TIMEOUT_SECONDS,
+                     help=f"host command timeout in seconds (default { _MAX_TIMEOUT_SECONDS})")
     run.add_argument("argv", nargs=argparse.REMAINDER)
     run.set_defaults(func=cmd_run)
 
@@ -885,7 +1046,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate = sub.add_parser("gate", parents=[common], help="fresh verification and strict preflight at a task boundary")
     gate.add_argument("--phase", required=True, choices=("start", "delivery"))
     gate.add_argument("--scope", action="append", help="repeat for applicable scopes; omit for all")
-    gate.add_argument("--timeout", type=int, default=120)
+    gate.add_argument("--timeout", type=_timeout_arg, default=120)
     gate.add_argument("--artifact", help="staged output file for delivery-time output checks")
     gate.add_argument("--trusted-execution", action="store_true")
     gate.set_defaults(func=cmd_gate)
@@ -895,7 +1056,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard.add_argument("--also-scope", action="append")
     guard.add_argument("--label", required=True)
     guard.add_argument("--trigger", choices=("command_failure", "ci_failure"), default="command_failure")
-    guard.add_argument("--timeout", type=int, default=120)
+    guard.add_argument("--timeout", type=_timeout_arg, default=120)
     guard.add_argument("--trusted-execution", action="store_true")
     guard.add_argument("argv", nargs=argparse.REMAINDER)
     guard.set_defaults(func=cmd_guard)
@@ -907,7 +1068,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if getattr(args, "timeout", 1) <= 0 or getattr(args, "limit", 0) < 0:
+        if "timeout" in vars(args) and not _valid_timeout(args.timeout):
+            raise LedgerError("invalid timeout or limit")
+        if getattr(args, "limit", 0) < 0:
             raise LedgerError("invalid timeout or limit")
         store = resolve_store(args.store)
         if args.command not in {"run", "guard"} and not getattr(args, "dry_run", False) and (args.command in {"add", "promote", "verify", "recur", "gate"} or (store / ".lock").exists()):
@@ -921,7 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
     except LedgerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
 

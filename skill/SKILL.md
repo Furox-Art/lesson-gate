@@ -91,7 +91,7 @@ If Node is unavailable, run `python3 <skill-dir>/scripts/lesson_gate.py` with th
 
 All commands accept `--store DIR`. `lesson_agent.py` (same directory) takes `--store DIR [--timeout N]` plus `learn`, `revise`, `suggest`, `audit`, `recall`, `task`, or `checkpoint`; see `references/agent-adapter.md`.
 
-Ledger commands add, promote and verify support `--dry-run` and writes zero bytes. Checker commands use POSIX-style splitting and one self-contained Python checker plus one fixture argument; use forward slashes on Windows.
+Ledger commands add, promote, verify and recur support `--dry-run` and writes zero bytes. Checker commands use POSIX-style splitting and one self-contained Python checker plus one fixture argument; use forward slashes on Windows.
 
 ## Secrets
 

@@ -115,6 +115,8 @@ skill/
   scripts/lesson_agent.py  platform-neutral persistent agent adapter
   references/schema.json   event schema for the JSONL ledger
   references/hooks.md      pre-commit and GitHub Actions snippets
+  references/agent-adapter.md  agent adapter contract
+  references/host-integration.md  host integration contract
 integrations/hermes/       optional Hermes plugin adapter
 tests/                     unittest suite
 ```
@@ -160,8 +162,9 @@ Both registries are published manually; there is no release script and no
 publish workflow. Keep the two distributions on the same version:
 
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
-   value, update the version strings in `python/README.md` and
-   `npm/README.md`, and set `VERSION` in all three CLI copies
+   value, update the version strings in the root `README.md`,
+   `python/README.md` and `npm/README.md`, `SECURITY.md`'s supported table
+   and the issue-template placeholders, and set `VERSION` in all three CLI copies
    (`python/src/lesson_gate/cli.py`, `skill/scripts/lesson_gate.py`,
    `npm/bin/lesson_gate.py`) plus `__version__` in
    `python/src/lesson_gate/__init__.py` to the same value.
