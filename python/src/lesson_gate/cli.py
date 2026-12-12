@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterator
@@ -349,7 +350,18 @@ def parse_scope(text: str) -> tuple[str, str]:
 
 def split_command(command: str) -> list[str]:
     try:
-        parts = shlex.split(command, posix=True)
+        if os.name == "nt":
+            # POSIX shlex eats backslashes (C:\tools\python.exe becomes
+            # C:toolspython.exe). Parse non-posix (quotes kept, backslashes
+            # literal), then strip one layer of surrounding quotes per token.
+            parts = [
+                part[1:-1]
+                if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'"
+                else part
+                for part in shlex.split(command, posix=False)
+            ]
+        else:
+            parts = shlex.split(command, posix=True)
     except ValueError as exc:
         raise LedgerError(f"cannot parse command {command!r}: {exc}") from exc
     if not parts:
@@ -438,23 +450,43 @@ def run_checker(paths: list[Path], fixture_index: int, timeout: float, trusted: 
                     "--chdir", "/work", "--", exe, "-I", "/work/checker.py", "/work/fixture"]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         cwd = None
-    # Spool output to temporary files: capture_output would buffer an
-    # unbounded checker flood in this process's memory before any slice.
-    with tempfile.TemporaryFile(mode="w+b") as outlog, \
-            tempfile.TemporaryFile(mode="w+b") as errlog:
+    # stdout is discarded (only the exit code is evidence); stderr is spooled
+    # to a temporary file capped by a watchdog so a flooding checker cannot
+    # fill the host disk before the timeout.
+    with tempfile.TemporaryFile(mode="w+b") as errlog:
         try:
-            result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout,
-                                    check=False, stdin=subprocess.DEVNULL,
-                                    stdout=outlog, stderr=errlog)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=errlog)
+        except OSError as exc:
             return None, str(exc)
+        stop_watch = threading.Event()
+
+        def _watch() -> None:
+            while not stop_watch.wait(0.2):
+                try:
+                    if errlog.tell() > 1024 * 1024:
+                        process.kill()
+                        return
+                except (OSError, ValueError):
+                    return
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            stop_watch.set()
+            return None, f"checker timed out after {timeout} seconds"
+        stop_watch.set()
         errlog.seek(0, os.SEEK_END)
         err_size = errlog.tell()
         errlog.seek(max(0, err_size - 65536))
         stderr_text = errlog.read(min(err_size, 65536)).decode("utf-8", "replace")
     if stderr_text.startswith("bwrap:") or "Traceback (most recent call last):" in stderr_text:
         return None, stderr_text[-500:].strip()
-    return result.returncode, stderr_text[-500:].strip()
+    return code, stderr_text[-500:].strip()
 
 
 
@@ -582,7 +614,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 checker.write_bytes(contents[0])
                 fixture.write_bytes(contents[2])
                 negative_exit, negative_error = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
-        except (LedgerError, OSError) as exc:
+        except (LedgerError, OSError, UnicodeError, ValueError, RecursionError) as exc:
             positive_exit = negative_exit = None
             positive_error, negative_error = str(exc), ""
         ok = fingerprint is not None and fingerprint == check_fingerprint(check) and positive_exit == 0 and negative_exit == 1
@@ -744,6 +776,66 @@ def cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_bounded_threaded(
+    process: subprocess.Popen[bytes], fd: int, output: Any, timeout: float
+) -> tuple[int, bool]:
+    """Fallback drain for platforms where selectors cannot poll a pipe fd
+    (e.g. Windows): a reader thread spools stdout under the same byte cap.
+    The child is always waited (and killed on deadline/overflow), never
+    abandoned. After the leader exits, the reader gets only a short grace
+    (0.5s, mirroring the selector loop's idle-after-exit break) to drain
+    buffered tail bytes; a grandchild still holding the pipe must neither
+    strand the run nor append its late output to the host's."""
+    import threading
+
+    overflow = False
+    total = 0
+    stop = threading.Event()
+
+    def _drain() -> None:
+        nonlocal overflow, total
+        while not stop.is_set():
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return
+            if not chunk or stop.is_set():
+                return
+            total += len(chunk)
+            if total > _MAX_ARTIFACT_BYTES:
+                overflow = True
+                if process.poll() is None:
+                    process.kill()
+                return
+            try:
+                output.write(chunk)
+            except (OSError, ValueError):
+                return
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        reader.join(timeout=5)
+        stop.set()
+        process.stdout.close()
+        raise subprocess.TimeoutExpired(process.args, timeout)
+    reader.join(timeout=0.5)
+    if reader.is_alive():
+        # A descendant still holds the pipe. Stop accepting its bytes and
+        # abandon the blocked daemon reader (it rechecks `stop` after its
+        # current read returns and discards whatever arrives).
+        stop.set()
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+    return (124 if overflow else code), overflow
+
+
 def _run_bounded(command: list[str], output: Any, timeout: float) -> tuple[int, bool]:
     """Run a host command spooling stdout to ``output`` under a byte cap.
 
@@ -758,9 +850,14 @@ def _run_bounded(command: list[str], output: Any, timeout: float) -> tuple[int, 
     fd = process.stdout.fileno()
     overflow = False
     total = 0
-    selector = selectors.DefaultSelector()
-    selector.register(fd, selectors.EVENT_READ)
     deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(fd, selectors.EVENT_READ)
+        selector.select(timeout=0)
+    except (OSError, ValueError):
+        selector.close()
+        return _run_bounded_threaded(process, fd, output, timeout)
     idle_after_exit = 0
     try:
         while True:
@@ -788,6 +885,9 @@ def _run_bounded(command: list[str], output: Any, timeout: float) -> tuple[int, 
                     break
     finally:
         selector.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
     code = process.wait()
     process.stdout.close()
     return (124 if overflow else code), overflow
@@ -879,6 +979,8 @@ def verify_output(args: argparse.Namespace) -> int:
         if row["status"] != "verified":
             failed = True
             continue
+        code: int | None = None
+        reason = ""
         try:
             fingerprint, contents = check_material(row["check"])
             if fingerprint != row["proof"]["check_hash"]:
@@ -887,12 +989,17 @@ def verify_output(args: argparse.Namespace) -> int:
                 checker, fixture = Path(directory) / "checker.py", Path(directory) / "fixture"
                 checker.write_bytes(contents[0])
                 fixture.write_bytes(payload)
-                code, _ = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
+                code, reason = run_checker([checker, fixture], 1, args.timeout, args.trusted_execution)
             if fingerprint != check_fingerprint(row["check"]):
                 code = None
-        except (LedgerError, OSError):
+                reason = "checker changed after verification"
+        except (LedgerError, OSError, UnicodeError, ValueError, RecursionError) as exc:
             code = None
-        print(f"output: {'PASS' if code == 0 else 'FAIL'} id={lid} exit={code}")
+            reason = str(exc)
+        suffix = ""
+        if code != 0 and reason:
+            suffix = f" reason={' '.join(reason.split())[:500]}"
+        print(f"output: {'PASS' if code == 0 else 'FAIL'} id={lid} exit={code}{suffix}")
         if code != 0:
             failed = True
             if code == 1:
@@ -1064,7 +1171,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_console() -> None:
+    # Localized OS error text (e.g. WinError strings) must not break UTF-8
+    # consumers of our output; pin console streams to UTF-8 when possible.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_console()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

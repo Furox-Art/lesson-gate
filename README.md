@@ -26,7 +26,7 @@ A host can enforce the following lifecycle instead of relying on the agent to re
 2. Capture corrections with **add**, or report an already known lesson ID with **recur**. Escaped recurrences invalidate the earlier proof and require a revised control.
 3. Repair the problem, promote a revised checker and fixtures, and verify. Repair work can use the lower-level **run** wrapper without the start gate.
 4. Stage the result and call **gate --phase delivery --artifact FILE**. Controls promoted with **--target output** check the actual staged bytes, not just their good/bad fixtures.
-5. Release the result only after exit 0. A rejected output is recorded as a blocked attempt; corrected output may be retried without changing a working checker.
+5. Release the result only after exit 0. A rejected output is recorded as a blocked attempt when the checker itself reports failure (an unrunnable checker fails closed without recording one); corrected output may be retried without changing a working checker.
 
 For an executable host task, **guard** runs the start gate, captures nonzero exits, stages stdout, and releases it only after the delivery gate passes.
 
@@ -121,7 +121,8 @@ $GATE promote <id> \
 # promote id=<sha256> status=promoted
 
 $GATE verify
-# PASS id=<sha256> positive=0 negative=1
+# PASS id=<sha256> positive=0 negative=1 (on Linux with bwrap; Windows is
+# fail-closed by default — pass --trusted-execution there, see above)
 
 $GATE preflight --text "write release notes" --scope user:global
 $GATE stats
@@ -135,17 +136,18 @@ The ledger defaults to `~/.qoder/lesson-gate`. Override it with `--store DIR` or
 | command | purpose |
 |---|---|
 | `add --scope K:V --trigger T --category C --expected E --actual A [--evidence X] [--keywords a,b] [--dry-run]` | record a lesson; identical content records a repeat |
-| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target output] [--dry-run]` | attach an executable check |
+| `promote ID --positive CMD --negative CMD [--cwd DIR] [--target fixture\|output] [--dry-run]` | attach an executable check |
 | `verify [--scope K:V ...] [--timeout N] [--record] [--trusted-execution] [--dry-run]` | run and record every check; exit 1 on a failing or unrunnable check |
 | `preflight [--text T] [--scope K:V ...] [--limit N] [--allow-unverified]` | print applicable rules; exit 1 on matched unverified debt |
 | `gate --phase PHASE [--scope K:V ...] [--timeout N] [--artifact FILE] [--trusted-execution]` | reverify and enforce all applicable lessons at a task boundary; exit 1 when blocked |
 | `guard --scope K:V [--also-scope K:V] --label LABEL [--trigger command_failure\|ci_failure] [--timeout N] [--trusted-execution] -- COMMAND ...` | gate a host task and hold stdout until delivery passes |
 | `recur ID [--dry-run]` | record an escaped recurrence and require a revised control |
-| `run --scope K:V --label LABEL [--trigger command_failure\|ci_failure] -- COMMAND ...` | execute an authorized command and capture failure |
+| `run --scope K:V --label LABEL [--trigger command_failure\|ci_failure] [--timeout N] -- COMMAND ...` | execute an authorized command and capture failure |
 | `stats [--json]` | counts, recurrence, open debt |
 | `export [--format agents\|json] [--include-open]` | verified rules, timestamps excluded; `json` emits one deterministic JSON object |
 
-Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command strings are split POSIX-style. Use the same Python interpreter as the CLI, a self-contained checker file, and one fixture argument. Use forward slashes on Windows. All commands accept `--store DIR` to override the ledger directory.
+Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME` (only the kind
+before `:` is validated; the value after it is free-form). Checker command strings are split POSIX-style. Use the same Python interpreter as the CLI, a self-contained checker file, and one fixture argument. Use forward slashes on Windows. All commands accept `--store DIR` to override the ledger directory (in the main CLI it comes after the subcommand; in `lesson_agent.py` it comes before).
 
 `skill/scripts/lesson_agent.py` is the separate host-owned persistent adapter; it takes `--store DIR [--timeout N]` plus one of `learn`, `revise`, `suggest`, `audit`, `recall`, `task`, or `checkpoint`. See `skill/references/agent-adapter.md`.
 
@@ -156,6 +158,11 @@ Scopes are `user:global`, `project:NAME`, or `repo:OWNER/NAME`. Checker command 
 | 0 | success; for `verify` every check passed |
 | 1 | `verify` had a failing or unrunnable check; `preflight` found unverified matched lessons; `gate`/`guard` blocked at a task boundary |
 | 2 | invalid input, corrupt ledger, or missing interpreter |
+
+`run` and `guard` pass through the host command's own exit code (for example
+3, or 124 on timeout and 127 when the command is not found), so a host exit
+of 2 is indistinguishable from lesson-gate's own usage error in those two
+commands.
 
 ## Determinism
 
@@ -213,7 +220,7 @@ npm wrapper and the PyPI package stay on the same version:
 1. Bump `version` in `python/pyproject.toml` and `npm/package.json` to the same
    value, keep the version strings in this README, `python/README.md`,
    `npm/README.md`, `SECURITY.md`'s supported table and the issue-template
-   placeholders current, and set `VERSION` in all three CLI copies
+   placeholders current, sync `CITATION.cff`, and set `VERSION` in all three CLI copies
    (`python/src/lesson_gate/cli.py`, `skill/scripts/lesson_gate.py`,
    `npm/bin/lesson_gate.py`) plus `__version__` in
    `python/src/lesson_gate/__init__.py` to the same value, otherwise
@@ -235,8 +242,9 @@ npm wrapper and the PyPI package stay on the same version:
    npm publish
    ```
 
-Other than `ci.yml` there is no release automation, tags step, or publish
-workflow in this repository; verify a version on each registry after uploading
+Other than `ci.yml` there is no release automation or publish workflow in
+this repository (a manual `git tag v<version>` still marks each release);
+verify a version on each registry after uploading
 rather than assuming it.
 
 ## Verification and trust boundaries

@@ -108,16 +108,26 @@ class CheckerInputBoundaries(unittest.TestCase):
     def test_run_checker_spools_output_not_capture_output(self) -> None:
         calls: dict[str, object] = {}
 
-        def fake_run(*args: Any, **kwargs: Any) -> Any:
-            calls.update(kwargs)
-            kwargs["stderr"].write(b"x" * 100000)
-            return mock.Mock(returncode=1, stderr="")
+        class FakeProcess:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                calls.update(kwargs)
+                self._errlog = kwargs["stderr"]
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._errlog.write(b"x" * 100000)
+                return 1
+
+            def kill(self) -> None:
+                pass
+
+            def poll(self) -> int | None:
+                return 1
 
         checker = self.dir / "chk.py"
         checker.write_text("import sys\n", encoding="utf-8")
         fixture = self.dir / "fix.txt"
         fixture.write_text("data\n", encoding="utf-8")
-        with mock.patch.object(subprocess, "run", fake_run):
+        with mock.patch.object(subprocess, "Popen", FakeProcess):
             code, message = lg.run_checker([checker, fixture], 1, 10, True)
         self.assertEqual(code, 1)
         self.assertNotIn("capture_output", calls)
@@ -161,9 +171,9 @@ class GuardAndRunBoundaries(unittest.TestCase):
             encoding="utf-8",
         )
         good = self.dir / "good.txt"
-        good.write_text("good\n", encoding="utf-8")
+        good.write_text("good\n", encoding="utf-8", newline="\n")
         bad = self.dir / "bad.txt"
-        bad.write_text("bad\n", encoding="utf-8")
+        bad.write_text("bad\n", encoding="utf-8", newline="\n")
         promoted = run_cli(
             "promote", "--store", self.store, lesson_id,
             "--positive", f"{sys.executable} {checker} {good}",
@@ -175,7 +185,7 @@ class GuardAndRunBoundaries(unittest.TestCase):
         host = self.dir / "host.py"
         host.write_text(
             "import subprocess, sys, time\n"
-            "sys.stdout.write('good\\n'); sys.stdout.flush()\n"
+            "sys.stdout.buffer.write(b'good\\n'); sys.stdout.buffer.flush()\n"
             "subprocess.Popen([sys.executable, '-c',\n"
             "  'import time,sys; time.sleep(1.5); sys.stdout.write(chr(69)+chr(86)+chr(73)+chr(76)); sys.stdout.flush()'],\n"
             "  stdout=sys.stdout)\n",
