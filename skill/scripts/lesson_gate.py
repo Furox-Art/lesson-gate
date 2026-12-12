@@ -821,7 +821,8 @@ def _run_bounded_threaded(
         process.wait()
         reader.join(timeout=5)
         stop.set()
-        process.stdout.close()
+        if process.stdout is not None:
+            process.stdout.close()
         raise subprocess.TimeoutExpired(process.args, timeout)
     reader.join(timeout=0.5)
     if reader.is_alive():
@@ -829,10 +830,11 @@ def _run_bounded_threaded(
         # abandon the blocked daemon reader (it rechecks `stop` after its
         # current read returns and discards whatever arrives).
         stop.set()
-        try:
-            process.stdout.close()
-        except OSError:
-            pass
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
     return (124 if overflow else code), overflow
 
 
