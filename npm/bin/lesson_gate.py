@@ -370,12 +370,24 @@ def split_command(command: str) -> list[str]:
 
 
 def _read_bounded(path: Path) -> bytes:
+    # Chunked reads: a single read(limit+1) request makes BufferedReader
+    # allocate a limit-sized buffer, which is measurably slow (~30x) even
+    # for tiny files on Windows. Same bytes, same cap semantics.
+    chunks: list[bytes] = []
+    total = 0
     with path.open("rb") as handle:
-        data = handle.read(_MAX_CHECK_FILE_BYTES + 1)
-    if len(data) > _MAX_CHECK_FILE_BYTES:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_CHECK_FILE_BYTES:
+                break
+            chunks.append(chunk)
+    if total > _MAX_CHECK_FILE_BYTES:
         raise LedgerError(
             f"checker input exceeds {_MAX_CHECK_FILE_BYTES} bytes: {path.name}")
-    return data
+    return b"".join(chunks)
 
 
 def check_inputs(check: dict[str, Any]) -> list[Path]:
