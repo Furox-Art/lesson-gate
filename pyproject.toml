@@ -43,3 +43,18 @@ mypy_path = ["skill/scripts", "tests", "."]
 # stable module name.
 explicit_package_bases = true
 warn_unused_configs = true
+
+# Coverage measures the standalone CLI copies the tests actually execute
+# (skill/scripts). The win32 ledger-lock block can only execute on Windows
+# and the two marked guards are unreachable through the CLI parser (types
+# are validated at parse time; verify always records a result row), so they
+# are excluded rather than left as permanent uncovered lines.
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = [
+    'if sys\.platform == "win32":',
+    'if "timeout" in vars\(args\)',
+    'if not args\.dry_run:',
+]
